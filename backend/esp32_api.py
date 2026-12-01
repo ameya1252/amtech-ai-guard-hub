@@ -19,7 +19,7 @@ COMMAND_SECONDS = 120
 ACTIVE = ("queued", "dispatched")
 CAPABILITIES = {
     "arm": True, "force_arm": True, "disarm": True, "stop": True,
-    "sensor_status": True, "schedule": False, "editable_contacts": False,
+    "sensor_status": True, "schedule": False, "shop_features": True, "editable_contacts": False,
     "camera_slots": 1, "camera_setup": False, "battery": False, "media": False,
     "remote_panic": False,
 }
@@ -56,8 +56,8 @@ def hub_for_shop(db, shop_id, lock=False):
     return (query.with_for_update() if lock else query).first()
 
 
-def expire_commands(db, serial):
-    now = datetime.now(timezone.utc)
+def expire_commands(db, serial, now=None):
+    now = now or datetime.now(timezone.utc)
     commands = db.query(Esp32Command).filter(Esp32Command.serial == serial, Esp32Command.status.in_(ACTIVE)).all()
     for command in commands:
         if utc(command.expires_at) <= now:
@@ -82,14 +82,14 @@ def status_dict(db, shop, hub):
     state = hub.reported_state or {}
     capabilities = capabilities_for_state(state)
     if getattr(g, 'user_id', shop.user_id) != shop.user_id:
-        capabilities = {**capabilities, **{key: False for key in ('arm','force_arm','disarm','stop','editable_contacts','media')}}
+        capabilities = {**capabilities, **{key: False for key in ('arm','force_arm','disarm','stop','editable_contacts','media','shop_features')}}
     return {
         "ok": True, "shop_id": shop.id, "device_type": "esp32", "capabilities": capabilities,
         "armed": state.get("arm_state") == "armed", "arm_state": state.get("arm_state", "unknown"),
         "heartbeat_timeout_seconds":heartbeat_timeout(hub), "status_revision":state.get("_status_revision",0), "hub_online": online(hub), "last_seen_at": utc(hub.last_seen_at).isoformat() if hub.last_seen_at else None,
         "battery_level": None, "pending_command": pending.name if pending else None,
         "pending_command_id": pending.id if pending else None,
-        "last_command": command_dict(latest), **{k: v for k, v in state.items() if k not in ("arm_state","_status_revision")},
+        "last_command": command_dict(latest), **{k: v for k, v in state.items() if k not in ("arm_state", "_status_revision", "_hours_checkpoint")},
     }
 
 
@@ -110,7 +110,7 @@ def esp32_metadata(shop_id):
         capabilities=capabilities_for_state(hub.reported_state)
         shop=db.get(Shop,shop_id)
         if shop and getattr(g,'user_id',shop.user_id)!=shop.user_id:
-            capabilities={**capabilities,**{key:False for key in ('arm','force_arm','disarm','stop','editable_contacts','media')}}
+            capabilities={**capabilities,**{key:False for key in ('arm','force_arm','disarm','stop','editable_contacts','media','shop_features')}}
         return {"device_type":"esp32","capabilities":capabilities}
 
 
@@ -352,6 +352,7 @@ def register_esp32_routes(app, auth_required, owned_shop_or_response, wake_alarm
             hub = db.query(Esp32Hub).filter(Esp32Hub.serial == serial).with_for_update().first()
             if not hub or not hmac.compare_digest(hub.token_hash, secret_hash(token)):
                 return jsonify({"ok": False, "error": "Invalid device credentials"}), 401
+            previous_seen = hub.last_seen_at
             hub.last_seen_at = datetime.now(timezone.utc)
             previous = hub.reported_state
             state["_status_revision"]=(previous or {}).get("_status_revision",0)+1
@@ -373,6 +374,8 @@ def register_esp32_routes(app, auth_required, owned_shop_or_response, wake_alarm
             new_alerts = []
             if hub.shop_id:
                 shop = db.get(Shop, hub.shop_id)
+                from shop_features import collect_hours, scheduled_dispatch
+                collect_hours(db, hub, shop, previous, previous_seen)
                 shop.armed = state["arm_state"] == "armed"
                 device = db.query(Device).filter(Device.shop_id == shop.id).first()
                 device.last_seen_at, device.status = hub.last_seen_at, "online"
@@ -408,8 +411,10 @@ def register_esp32_routes(app, auth_required, owned_shop_or_response, wake_alarm
                         enqueue_evidence(db, hub, alert)
                 expire_commands(db, serial)
                 pending = db.query(Esp32Command).filter(Esp32Command.serial == serial, Esp32Command.status.in_(ACTIVE)).first()
-                if pending:
+                if pending and scheduled_dispatch(db, hub, pending):
                     pending.status = "dispatched"
+                else:
+                    pending = None
             else:
                 pending = None
                 accepted = record_factory_events(db, hub, events)

@@ -1,0 +1,211 @@
+from datetime import datetime, timedelta, timezone
+from io import BytesIO
+import os
+import unittest
+from unittest.mock import MagicMock, patch
+from uuid import uuid4
+
+from PIL import Image
+
+import test_esp32 as fixture
+from database import Alert, Esp32Command, Esp32Hub, HubAlarmPhoto, SessionLocal
+from shop_features_models import ScheduledArmAttempt
+from shop_features import expire_scheduled_commands, next_occurrence, report_spans, run_schedule_tick
+from types import SimpleNamespace
+
+
+class ShopFeatureTests(unittest.TestCase):
+    sync = fixture.Esp32Tests.sync
+
+    def setUp(self):
+        fixture.Esp32Tests.setUp(self)
+        self.path = f'/shop/{self.shop_id}/esp32/shop-features'
+        self.worker = patch.dict(os.environ, {'NETTRA_SCHEDULE_WORKER': '1'})
+        self.worker.start()
+        self.addCleanup(self.worker.stop)
+
+    def settings(self, **changes):
+        initial = self.client.get(self.path, headers=self.auth).json['settings']
+        return self.client.put(self.path, headers=self.auth, json={**initial, **changes})
+
+    def due_attempt(self, due=None, last_seen=None):
+        from shop_features_models import ShopFeatures
+        now = datetime.now(timezone.utc)
+        self.assertEqual(self.settings(schedule_enabled=True, weekdays=list(range(7))).status_code, 200)
+        with SessionLocal() as db:
+            db.get(ShopFeatures, self.shop_id).next_arm_at = due or now - timedelta(seconds=1)
+            if last_seen:
+                db.get(Esp32Hub, 'ESP32-TEST').last_seen_at = last_seen
+            db.commit()
+        run_schedule_tick(now)
+        run_schedule_tick(now)
+        with SessionLocal() as db:
+            return db.query(ScheduledArmAttempt).one()
+
+    def test_normal_arm_is_once_only_and_uses_hub_confirmation(self):
+        attempt = self.due_attempt()
+        self.assertEqual(attempt.outcome, 'pending')
+        command = self.sync().json['command']
+        self.assertEqual(command['name'], 'arm')
+        self.assertEqual(command['id'], attempt.command_id)
+        armed = {**fixture.STATE, 'arm_state': 'armed', 'camera_protection_active': True}
+        response = self.sync(armed, ack={'id': command['id'], 'status': 'applied'})
+        self.assertEqual(response.status_code, 200)
+        run_schedule_tick()
+        with SessionLocal() as db:
+            self.assertEqual(db.get(ScheduledArmAttempt, attempt.id).outcome, 'applied')
+            self.assertEqual(db.query(Esp32Command).count(), 1)
+            self.assertEqual(db.query(Alert).count(), 0)
+
+    def test_offline_attempt_skips_does_not_catch_up_and_alerts_once(self):
+        attempt = self.due_attempt(last_seen=datetime.now(timezone.utc)-timedelta(minutes=3))
+        self.assertEqual(attempt.outcome, 'skipped')
+        self.assertIn('offline', attempt.reason)
+        self.assertIsNone(self.sync().json['command'])
+        with SessionLocal() as db:
+            self.assertEqual(db.query(Esp32Command).count(), 0)
+            self.assertEqual(db.query(Alert).filter_by(event_type='scheduled-arm-missed').count(), 1)
+
+    def test_late_worker_skips_a_missed_window(self):
+        attempt = self.due_attempt(due=datetime.now(timezone.utc)-timedelta(minutes=3))
+        self.assertEqual(attempt.outcome, 'skipped')
+        self.assertIn('window passed', attempt.reason)
+        self.assertIsNone(self.sync().json['command'])
+
+    def test_queued_command_expires_if_no_dispatch_and_notifies_once(self):
+        attempt = self.due_attempt()
+        future = datetime.now(timezone.utc) + timedelta(minutes=2)
+        expire_scheduled_commands(future)
+        run_schedule_tick(future)
+        run_schedule_tick(future)
+        self.assertIsNone(self.sync().json['command'])
+        with SessionLocal() as db:
+            self.assertEqual(db.get(ScheduledArmAttempt, attempt.id).outcome, 'expired')
+            self.assertEqual(db.query(Alert).count(), 1)
+
+    def test_hub_rejection_preserves_reason(self):
+        attempt = self.due_attempt()
+        self.sync()
+        self.sync(ack={'id': attempt.command_id, 'status': 'rejected', 'reason': 'Shutter 1 is open'})
+        run_schedule_tick()
+        with SessionLocal() as db:
+            self.assertEqual(db.get(ScheduledArmAttempt, attempt.id).reason, 'Shutter 1 is open')
+            self.assertEqual(db.query(Alert).count(), 1)
+
+    def test_manual_disarm_preempts_a_pending_schedule(self):
+        attempt = self.due_attempt()
+        response = self.client.post(f'/shop/{self.shop_id}/disarm', headers=self.auth)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.sync().json['command']['name'], 'disarm')
+        run_schedule_tick()
+        with SessionLocal() as db:
+            self.assertEqual(db.get(ScheduledArmAttempt, attempt.id).outcome, 'cancelled')
+            self.assertEqual(db.query(Alert).count(), 0)
+
+    def test_owner_validation_and_concurrent_edit_revision(self):
+        self.assertEqual(self.settings(timezone='invalid').status_code, 400)
+        self.assertEqual(self.settings(schedule_enabled=True).status_code, 400)
+        self.assertEqual(self.settings(hours_enabled=True, shutters=[]).status_code, 400)
+        self.assertEqual(self.settings(hours_enabled=True).status_code, 200)
+        self.assertEqual(self.settings(revision=0).status_code, 409)
+        response = self.client.post('/auth/signup', json=dict(email='outsider@example.com',
+                                    password='good-fixture-password', phone_number='+918550991123'))
+        self.assertEqual(self.client.get(self.path, headers={'Authorization': f"Bearer {response.json['token']}"}).status_code, 403)
+
+    def test_shutter_reporting_collects_disarmed_transitions_and_excludes_gap(self):
+        self.assertEqual(self.settings(hours_enabled=True, shutters=[1, 2], timezone='UTC').status_code, 200)
+        end = datetime.now(timezone.utc) - timedelta(seconds=1)
+
+        class Clock(datetime):
+            stamp = end
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls.stamp
+
+        states = [
+            (80, {}), (75, {'shutter_1':'open'}), (70, {'shutter_2':'open'}),
+            (65, {'shutter_2':'open'}), (60, {}), (13, {}),
+            (8, {'shutter_1':'open'}), (3, {}),
+        ]
+        with patch('esp32_api.datetime', Clock):
+            for age, edit in states:
+                Clock.stamp = end-timedelta(seconds=age)
+                state = {**fixture.STATE, **edit, 'status_protocol_version':2}
+                self.assertEqual(self.sync(state).status_code, 200)
+        report = self.client.get(f'/shop/{self.shop_id}/esp32/shop-hours?period=week', headers=self.auth)
+        self.assertEqual(report.status_code, 200)
+        result = report.json['days'][-1]
+        self.assertIsNotNone(result['first_open'])
+        self.assertIsNotNone(result['final_close'])
+        self.assertAlmostEqual(result['open_minutes'], .3, places=1)
+        self.assertGreater(result['unknown_minutes'], 0)
+        self.assertFalse(result['armed_after_close'])
+
+
+class TimeRulesTests(unittest.TestCase):
+    def test_dst_missing_hour_skip_and_repeat_runs_once(self):
+        config = SimpleNamespace(schedule_enabled=True, timezone_name='America/Los_Angeles',
+                                 weekdays=list(range(7)), arm_time='02:30', exceptions={})
+        spring = next_occurrence(config, datetime(2026, 3, 8, 8, tzinfo=timezone.utc))
+        self.assertEqual(spring, datetime(2026, 3, 9, 9, 30, tzinfo=timezone.utc))
+        config.arm_time = '01:30'
+        fall = next_occurrence(config, datetime(2026, 11, 1, 7, tzinfo=timezone.utc))
+        self.assertEqual(fall, datetime(2026, 11, 1, 8, 30, tzinfo=timezone.utc))
+        self.assertEqual(next_occurrence(config, fall).day, 2)
+        config.exceptions = {'2026-11-02': None, '2026-11-03': '23:59'}
+        self.assertEqual(next_occurrence(config, fall), datetime(2026, 11, 4, 7, 59, tzinfo=timezone.utc))
+
+    def test_overnight_open_time_and_gap_are_not_fake_transitions(self):
+        day = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        rows = [(day-timedelta(hours=2), day+timedelta(hours=1), 'open', False),
+                (day+timedelta(hours=2), day+timedelta(hours=3), 'closed', False)]
+        result = report_spans(rows, day, day+timedelta(days=1), day+timedelta(hours=4))
+        self.assertEqual(result['open_minutes'], 60)
+        self.assertEqual(result['unknown_minutes'], 120)
+        self.assertIsNone(result['first_open'])
+        self.assertIsNone(result['final_close'])
+
+
+class WeaponAdvisoryTests(unittest.TestCase):
+    sync = fixture.Esp32Tests.sync
+
+    def setUp(self):
+        fixture.Esp32Tests.setUp(self)
+        from test_evidence import ENV
+        self.token = self.client.put(f'/shop/{self.shop_id}/evidence-recorder', headers=self.auth,
+                                     json={'enabled': False, 'camera_ids':[1]}).json['token']
+        from database import EvidenceRecorder
+        with SessionLocal() as db:
+            db.get(EvidenceRecorder, 'ESP32-TEST').enabled = True
+            db.commit()
+        digest = 'a'*64
+        env = patch.dict(os.environ, {**ENV, 'NETTRA_WEAPON_PILOT': f'ESP32-TEST:1:{digest}'})
+        env.start()
+        self.addCleanup(env.stop)
+        self.headers = {'X-NETTRA-RECORDER-SERIAL':'ESP32-TEST', 'X-NETTRA-RECORDER-TOKEN':self.token,
+                        'X-NETTRA-CAMERA-ID':'1', 'X-NETTRA-CAMERA-REVISION':'factory',
+                        'X-NETTRA-MODEL-SHA256':digest, 'X-NETTRA-DETECTION-ID':str(uuid4())}
+        image = BytesIO()
+        Image.new('RGB', (320, 180), 'grey').save(image, format='JPEG')
+        self.image = image.getvalue()
+
+    def upload(self, **changes):
+        return self.client.post('/evidence/recorder/weapon-advisories',
+                                headers={**self.headers, **changes}, data=self.image, content_type='image/jpeg')
+
+    def test_scoped_disarmed_advisory_is_idempotent_and_has_private_snapshot(self):
+        storage = MagicMock()
+        with patch('weapon_api.storage', return_value=storage):
+            self.assertEqual(self.upload(**{'X-NETTRA-RECORDER-TOKEN':'wrong'}).status_code, 401)
+            self.assertEqual(self.upload(**{'X-NETTRA-CAMERA-REVISION':'stale'}).status_code, 403)
+            self.assertEqual(self.upload(**{'X-NETTRA-MODEL-SHA256':'b'*64}).status_code, 403)
+            self.assertEqual(self.upload().json['status'], 'accepted')
+            self.assertEqual(self.upload().json['status'], 'already_accepted')
+            self.assertEqual(self.upload(**{'X-NETTRA-DETECTION-ID':str(uuid4())}).json['status'], 'cooldown')
+        self.assertEqual(storage.put_object.call_count, 2)
+        with SessionLocal() as db:
+            self.assertEqual(db.query(Esp32Command).count(), 0)
+            self.assertEqual(db.query(Alert).one().event_type, 'possible-handgun-1')
+            self.assertEqual(db.query(HubAlarmPhoto).one().status, 'ready')
+            self.assertFalse(db.get(Esp32Hub, 'ESP32-TEST').reported_state['siren_active'])

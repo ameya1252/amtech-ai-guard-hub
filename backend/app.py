@@ -131,6 +131,8 @@ def start_database_keepalive():
     )
 
 
+import shop_features_models  # Register additive tables before database initialization.
+
 init_db()
 start_database_keepalive()
 
@@ -1564,7 +1566,12 @@ register_live_routes(app, auth_required, owned_shop_or_response)
 register_esp32_routes(app, auth_required, owned_shop_or_response, wake_alarm_pushes)
 register_camera_advisory_routes(app, lambda messages: send_expo_push_messages(messages))
 register_operations_routes(app, auth_required, owned_shop_or_response, lambda: r2_client())
+from shop_features import register_shop_features, start_scheduler
+from weapon_api import register_weapon_routes
+register_shop_features(app, auth_required, owned_shop_or_response)
+register_weapon_routes(app)
 start_alarm_push_worker(lambda messages: send_expo_push_messages(messages))
+start_scheduler()
 
 
 if __name__ == "__main__":

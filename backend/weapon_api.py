@@ -1,0 +1,103 @@
+"""Accept scoped cloud camera advisories. No hub commands are issued here."""
+import base64
+import hashlib
+import hmac
+import os
+import re
+from datetime import timedelta
+from uuid import UUID, uuid4
+
+from flask import jsonify, request
+
+from alarm_photo_api import MAX_PHOTO_BYTES, bounded_photo_processing, optimize_photo
+from alarm_push import enqueue_alarm_pushes, wake_alarm_pushes
+from database import Alert, Esp32Hub, EvidenceRecorder, HubAlarmPhoto, SessionLocal, Shop
+from evidence_api import RETENTION, now, storage, storage_ready
+from esp32_camera_api import revisions
+
+COOLDOWN = timedelta(seconds=60)
+
+
+def register_weapon_routes(app):
+    @app.post('/evidence/recorder/weapon-advisories')
+    @bounded_photo_processing
+    def advisory():
+        pilot = os.getenv('NETTRA_WEAPON_PILOT', '')
+        scope = re.fullmatch(r'([\w-]{1,128}):([12]):([a-f0-9]{64})', pilot)
+        if not scope:
+            return jsonify(ok=False, error='Weapon pilot is not enabled'), 404
+        serial = request.headers.get('X-NETTRA-RECORDER-SERIAL', '')
+        token = request.headers.get('X-NETTRA-RECORDER-TOKEN', '')
+        if serial != scope[1] or not 20 <= len(token) <= 128:
+            return jsonify(ok=False, error='Recorder authentication required'), 401
+        try:
+            camera = int(request.headers.get('X-NETTRA-CAMERA-ID', ''))
+            request_id = UUID(request.headers.get('X-NETTRA-DETECTION-ID', ''))
+        except (ValueError, TypeError):
+            return jsonify(ok=False, error='Invalid detection metadata'), 400
+        model = request.headers.get('X-NETTRA-MODEL-SHA256', '')
+        revision = request.headers.get('X-NETTRA-CAMERA-REVISION', '')
+        if camera != int(scope[2]) or model != scope[3]:
+            return jsonify(ok=False, error='Camera or model is outside the pilot'), 403
+        if request.mimetype != 'image/jpeg' or not request.content_length or not 4 <= request.content_length <= MAX_PHOTO_BYTES:
+            return jsonify(ok=False, error='Supply a JPEG of at most one MiB'), 413
+
+        event_type = f'possible-handgun-{camera}'
+        with SessionLocal() as db:
+            # Same scoped credential and lock as recorder poll; never trust a supplied shop ID.
+            recorder = db.query(EvidenceRecorder).filter_by(serial=serial).with_for_update().first()
+            hub = db.get(Esp32Hub, serial) if recorder else None
+            if not (recorder and recorder.enabled and hub and hub.shop_id and recorder.shop_id == hub.shop_id and
+                    hmac.compare_digest(recorder.token_hash, hashlib.sha256(token.encode()).hexdigest())):
+                return jsonify(ok=False, error='Recorder authentication required'), 401
+            shop = db.get(Shop, hub.shop_id)
+            state = hub.reported_state or {}
+            enabled = {c['camera_id'] for c in state.get('cameras', []) if c.get('enabled')}
+            if not state.get('cameras'):
+                enabled = {1}
+            if not shop or camera not in recorder.camera_ids or camera not in enabled or revision != revisions(state, camera)[0]:
+                return jsonify(ok=False, error='Camera is no longer enrolled'), 403
+            alert_id = hashlib.sha256(f'weapon:{shop.id}:{serial}:{camera}:{model}:{request_id}'.encode()).hexdigest()
+            if db.get(Alert, alert_id):
+                return jsonify(ok=True, status='already_accepted')
+            stamp = now()
+            recent = db.query(Alert.id).filter_by(shop_id=shop.id, event_type=event_type).filter(
+                Alert.timestamp > stamp - COOLDOWN).first()
+            if recent:
+                return jsonify(ok=True, status='cooldown')
+            raw = request.stream.read(MAX_PHOTO_BYTES + 1)
+            if len(raw) != request.content_length:
+                return jsonify(ok=False, error='Incomplete JPEG'), 400
+            try:
+                media = optimize_photo(raw)
+            except ValueError as exc:
+                return jsonify(ok=False, error=str(exc)), 400
+            digest = hashlib.sha256(raw).hexdigest()
+            photo_id = uuid4().hex
+            objects = {}
+            if storage_ready():
+                try:
+                    store = storage()
+                    for kind, body in media.items():
+                        sha = hashlib.sha256(body).hexdigest()
+                        key = f'evidence/v1/{serial}/weapon/{alert_id}/{kind}-{sha}.jpg'
+                        store.put_object(Bucket=os.environ['NETTRA_MEDIA_BUCKET'], Key=key, Body=body,
+                                         ContentType='image/jpeg', CacheControl='private, no-store',
+                                         ContentMD5=base64.b64encode(hashlib.md5(body).digest()).decode(),
+                                         Metadata={'sha256': sha})
+                        objects[kind] = {'key': key, 'size': len(body), 'sha256': sha}
+                except Exception:
+                    app.logger.warning('Private weapon advisory snapshot storage unavailable')
+                    objects = {}
+            alert = Alert(id=alert_id, shop_id=shop.id, event_type=event_type, timestamp=stamp)
+            db.add(alert)
+            db.flush()
+            db.add(HubAlarmPhoto(id=photo_id, alert_id=alert.id, serial=serial, camera_id=camera,
+                                 event_at=stamp, expires_at=stamp + RETENTION, captured_at=stamp,
+                                 status='ready' if objects else 'unavailable',
+                                 reason=None if objects else 'storage_unavailable',
+                                 source_sha256=digest, manifest={'objects': objects}))
+            enqueue_alarm_pushes(db, alert, shop)
+            db.commit()
+        wake_alarm_pushes()
+        return jsonify(ok=True, status='accepted')

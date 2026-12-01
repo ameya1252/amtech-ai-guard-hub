@@ -77,6 +77,14 @@ def deliver_pending_alarm_pushes(send_push, limit=20):
                        "body": f"{label} at {shop.shop_name}. Check the hub's current status.",
                        "sound": "default", "channelId": "alerts", "priority": "high",
                        "data": {"shop_id": shop.id, "alert_id": alert.id, "event_type": alert.event_type}}
+            if alert.event_type.startswith("possible-handgun-"):
+                message.update(title="Nettra security advisory", body="Open Nettra to review a camera advisory.",
+                               sound=None, channelId="security-advisories", priority="normal")
+            elif alert.event_type == "scheduled-arm-missed":
+                from shop_features_models import ScheduledArmAttempt
+                attempt = db.get(ScheduledArmAttempt, alert.id)
+                message.update(title="Scheduled Arm did not complete",
+                               body=(attempt.reason if attempt else None) or "Check the hub and review Scheduled Arm in Nettra.")
             token_id, token_value = token.id, token.expo_push_token
 
         outcome, ticket_id, invalid_token = "pending", None, False
