@@ -8,7 +8,7 @@ from uuid import uuid4
 from PIL import Image
 
 import test_esp32 as fixture
-from database import Alert, Esp32Command, Esp32Hub, HubAlarmPhoto, SessionLocal
+from database import AlarmPushDelivery, Alert, AlertEvidence, Esp32Command, Esp32Hub, HubAlarmPhoto, SessionLocal
 from shop_features_models import ScheduledArmAttempt, ShopFeatures, ShopHoursSpan
 from shop_features import disarm_occurrence, expire_scheduled_commands, next_occurrence, report_spans, run_hours_tick, run_schedule_tick
 from types import SimpleNamespace
@@ -298,6 +298,9 @@ class WeaponAdvisoryTests(unittest.TestCase):
 
     def test_scoped_disarmed_advisory_is_idempotent_and_has_private_snapshot(self):
         storage = MagicMock()
+        registered = self.client.post('/me/push-token', headers=self.auth,
+                                      json={'expo_push_token': 'ExponentPushToken[fixture-advisory]', 'platform': 'ios'})
+        self.assertEqual(registered.status_code, 200)
         with patch('weapon_api.storage', return_value=storage):
             self.assertEqual(self.upload(**{'X-NETTRA-RECORDER-TOKEN':'wrong'}).status_code, 401)
             self.assertEqual(self.upload(**{'X-NETTRA-CAMERA-REVISION':'stale'}).status_code, 403)
@@ -308,6 +311,52 @@ class WeaponAdvisoryTests(unittest.TestCase):
         self.assertEqual(storage.put_object.call_count, 2)
         with SessionLocal() as db:
             self.assertEqual(db.query(Esp32Command).count(), 0)
-            self.assertEqual(db.query(Alert).one().event_type, 'possible-handgun-1')
+            alert = db.query(Alert).one()
+            self.assertEqual(alert.event_type, 'possible-handgun-1')
             self.assertEqual(db.query(HubAlarmPhoto).one().status, 'ready')
+            self.assertEqual(db.query(AlarmPushDelivery).one().alert_id, alert.id)
+            job = db.query(AlertEvidence).one()
+            self.assertEqual((job.alert_id, job.camera_id, job.status), (alert.id, 1, 'pending'))
             self.assertFalse(db.get(Esp32Hub, 'ESP32-TEST').reported_state['siren_active'])
+        from alarm_push import deliver_pending_alarm_pushes
+        push = MagicMock(return_value={'data': [{'status': 'ok', 'id': 'fixture-ticket'}]})
+        deliver_pending_alarm_pushes(push)
+        push.assert_called_once()
+        message = push.call_args.args[0][0]
+        self.assertEqual(message['data']['alert_id'], alert.id)
+        self.assertEqual(message['channelId'], 'security-advisories')
+        self.assertIsNone(message['sound'])
+
+    def test_recorded_clip_keeps_the_detection_frame_as_the_visible_photo(self):
+        storage = MagicMock()
+        storage.generate_presigned_url.side_effect = (
+            lambda _operation, Params, **_options: 'https://private.invalid/' + Params['Key'])
+        with patch('evidence_api.storage', return_value=storage), patch('weapon_api.storage', return_value=storage):
+            detected_at = round(1000 * (datetime.now(timezone.utc) - timedelta(seconds=2)).timestamp())
+            self.assertEqual(self.upload(**{'X-NETTRA-DETECTED-AT-MS': '0'}).status_code, 400)
+            self.assertEqual(self.upload(**{'X-NETTRA-DETECTED-AT-MS': str(detected_at)}).json['status'], 'accepted')
+            poll = self.client.post('/evidence/recorder/poll', headers=self.headers,
+                                    json={'cameras': [{'camera_id': 1, 'online': True}],
+                                          'camera_config_protocol_version': 2, 'cloud_ingest_protocol_version': 1})
+            job = poll.json['jobs'][0]
+            self.assertEqual((job['camera_id'], job['pre_seconds'], job['post_seconds']), (1, 5, 10))
+            self.assertEqual(round(datetime.fromisoformat(job['event_at']).timestamp() * 1000), detected_at)
+            with SessionLocal() as db:
+                alert_id = db.query(Alert).one().id
+            url = f'/alerts/{self.shop_id}/{alert_id}/evidence'
+            pending = self.client.get(url, headers=self.auth).json['evidence'][0]
+            self.assertEqual((pending['status'], pending['video_status']), ('ready', 'capturing'))
+            self.assertEqual(pending['photo_offset_seconds'], 0)
+            self.assertIn('/weapon/', pending['photo']['url'])
+            with SessionLocal() as db:
+                row = db.get(AlertEvidence, job['id'])
+                row.status = 'ready'
+                row.manifest = dict(pre_seconds=5, post_seconds=10, photo_offset_seconds=-2,
+                                    objects={'photo': {'key': 'buffered.jpg', 'size': 10},
+                                             'thumbnail': {'key': 'buffered-thumb.jpg', 'size': 5},
+                                             'video': {'key': 'incident.mp4', 'size': 100}})
+                db.commit()
+            ready = self.client.get(url, headers=self.auth).json['evidence'][0]
+            self.assertEqual(ready['photo']['url'], pending['photo']['url'])
+            self.assertEqual((ready['video_status'], ready['pre_seconds'], ready['post_seconds']), ('ready', 5, 10))
+            self.assertEqual(ready['video']['url'], 'https://private.invalid/incident.mp4')

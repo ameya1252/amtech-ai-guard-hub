@@ -27,6 +27,7 @@ KINDS = {'photo': ('image/jpeg', 'jpg', 2_000_000),
          'video': ('video/mp4', 'mp4', 6_000_000)}
 REASONS = {'buffer_missing', 'camera_offline', 'capture_failed', 'storage_unavailable',
            'upload_failed', 'recorder_disabled', 'retry_exhausted', 'clock_unsynchronized'}
+DETECTION_SNAPSHOT_SOURCE = 'weapon_detection'
 
 
 def now():
@@ -55,6 +56,12 @@ def storage():
                                       response_checksum_validation='when_required'))
 
 
+def enqueue_camera_recording(db, hub, alert, camera_id):
+    timestamp = utc(alert.timestamp)
+    db.add(AlertEvidence(id=uuid4().hex, alert_id=alert.id, serial=hub.serial, camera_id=camera_id,
+                         event_at=timestamp, expires_at=timestamp + RETENTION, status='pending'))
+
+
 def enqueue_evidence(db, hub, alert):
     from alarm_photo_api import enqueue_alarm_photos
     enqueue_alarm_photos(db, hub, alert)
@@ -69,9 +76,7 @@ def enqueue_evidence(db, hub, alert):
     for camera_id in recorder.camera_ids:
         if camera_id not in enabled or (camera and camera != camera_id):
             continue
-        timestamp = utc(alert.timestamp)
-        db.add(AlertEvidence(id=uuid4().hex, alert_id=alert.id, serial=hub.serial, camera_id=camera_id,
-                             event_at=timestamp, expires_at=timestamp + RETENTION, status='pending'))
+        enqueue_camera_recording(db, hub, alert, camera_id)
 
 
 def describe(row, urls=False):
@@ -159,7 +164,9 @@ def describe_alerts(db, alert_ids, urls=False):
         cards = by_alert.setdefault(row.alert_id, {})
         photo = describe_photo(row, urls)
         previous = cards.get(row.camera_id)
-        if (previous and previous['status'] in ('ready', 'partial')
+        detection_snapshot = (row.manifest or {}).get('source') == DETECTION_SNAPSHOT_SOURCE
+        if (previous and (not detection_snapshot or photo['status'] != 'ready')
+                and previous['status'] in ('ready', 'partial')
                 and type(previous.get('photo_offset_seconds')) in (int, float)
                 and -2.25 <= previous['photo_offset_seconds'] <= -1.75):
             # Once verified buffered evidence is ready, prefer its pre-alarm photo.

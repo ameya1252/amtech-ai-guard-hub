@@ -109,7 +109,7 @@ def optimize_photo(data):
 
 
 def describe_photo(row, urls=False):
-    from evidence_api import now, utc, storage, storage_ready, KINDS
+    from evidence_api import DETECTION_SNAPSHOT_SOURCE, KINDS, now, storage, storage_ready, utc
     expired = utc(row.expires_at) <= now()
     overdue = row.status == 'pending' and utc(row.event_at) + UPLOAD_WINDOW < now()
     status = 'expired' if expired else 'unavailable' if overdue else row.status
@@ -118,6 +118,8 @@ def describe_photo(row, urls=False):
                   expires_at=utc(row.expires_at).isoformat(), pre_seconds=0, post_seconds=0,
                   capture_mode='snapshot', captured_at=utc(row.captured_at).isoformat() if row.captured_at else None,
                   has_thumbnail=status == 'ready' and 'thumbnail' in (row.manifest or {}).get('objects', {}))
+    if (row.manifest or {}).get('source') == DETECTION_SNAPSHOT_SOURCE:
+        result.update(capture_mode='recorded_frame', photo_offset_seconds=0)
     if urls and status == 'ready' and storage_ready():
         client = storage()
         ttl = max(1, min(300, int((utc(row.expires_at) - now()).total_seconds())))

@@ -1570,7 +1570,7 @@ def alerts(shop_id):
             query = query.filter(or_(
                 Alert.event_type.startswith('intrusion'), Alert.event_type.startswith('shutter'),
                 Alert.event_type.in_(('smoke', 'panic', 'scheduled-arm-missed', 'scheduled-disarm-missed',
-                                      'shop-opened-early', 'shop-still-open',
+                                      'shop-opened-early', 'shop-still-open', 'possible-handgun-1', 'possible-handgun-2',
                                       *(f'camera-interference-{n}' for n in range(1, 5)))),
             ))
         elif view == 'system':

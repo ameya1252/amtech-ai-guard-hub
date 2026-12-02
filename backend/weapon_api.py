@@ -4,7 +4,7 @@ import hashlib
 import hmac
 import os
 import re
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
 
 from flask import jsonify, request
@@ -12,7 +12,7 @@ from flask import jsonify, request
 from alarm_photo_api import MAX_PHOTO_BYTES, bounded_photo_processing, optimize_photo
 from alarm_push import enqueue_alarm_pushes, wake_alarm_pushes
 from database import Alert, Esp32Hub, EvidenceRecorder, HubAlarmPhoto, SessionLocal, Shop
-from evidence_api import RETENTION, now, storage, storage_ready
+from evidence_api import DETECTION_SNAPSHOT_SOURCE, RETENTION, enqueue_camera_recording, now, storage, storage_ready
 from esp32_camera_api import revisions
 
 COOLDOWN = timedelta(seconds=60)
@@ -61,8 +61,17 @@ def register_weapon_routes(app):
             if db.get(Alert, alert_id):
                 return jsonify(ok=True, status='already_accepted')
             stamp = now()
+            detected_at = request.headers.get('X-NETTRA-DETECTED-AT-MS')
+            event_at = stamp
+            if detected_at is not None:
+                try:
+                    event_at = datetime.fromtimestamp(int(detected_at) / 1000, timezone.utc)
+                except (ValueError, OverflowError, OSError):
+                    return jsonify(ok=False, error='Invalid detection time'), 400
+                if not stamp - timedelta(seconds=30) <= event_at <= stamp + timedelta(seconds=2):
+                    return jsonify(ok=False, error='Detection time is outside the live window'), 400
             recent = db.query(Alert.id).filter_by(shop_id=shop.id, event_type=event_type).filter(
-                Alert.timestamp > stamp - COOLDOWN).first()
+                Alert.timestamp > event_at - COOLDOWN).first()
             if recent:
                 return jsonify(ok=True, status='cooldown')
             raw = request.stream.read(MAX_PHOTO_BYTES + 1)
@@ -89,14 +98,15 @@ def register_weapon_routes(app):
                 except Exception:
                     app.logger.warning('Private weapon advisory snapshot storage unavailable')
                     objects = {}
-            alert = Alert(id=alert_id, shop_id=shop.id, event_type=event_type, timestamp=stamp)
+            alert = Alert(id=alert_id, shop_id=shop.id, event_type=event_type, timestamp=event_at)
             db.add(alert)
             db.flush()
             db.add(HubAlarmPhoto(id=photo_id, alert_id=alert.id, serial=serial, camera_id=camera,
-                                 event_at=stamp, expires_at=stamp + RETENTION, captured_at=stamp,
+                                 event_at=event_at, expires_at=event_at + RETENTION, captured_at=event_at,
                                  status='ready' if objects else 'unavailable',
                                  reason=None if objects else 'storage_unavailable',
-                                 source_sha256=digest, manifest={'objects': objects}))
+                                 source_sha256=digest, manifest={'objects': objects, 'source': DETECTION_SNAPSHOT_SOURCE}))
+            enqueue_camera_recording(db, hub, alert, camera)
             enqueue_alarm_pushes(db, alert, shop)
             db.commit()
         wake_alarm_pushes()
