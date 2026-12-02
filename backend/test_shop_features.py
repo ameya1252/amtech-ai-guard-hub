@@ -360,3 +360,31 @@ class WeaponAdvisoryTests(unittest.TestCase):
             self.assertEqual(ready['photo']['url'], pending['photo']['url'])
             self.assertEqual((ready['video_status'], ready['pre_seconds'], ready['post_seconds']), ('ready', 5, 10))
             self.assertEqual(ready['video']['url'], 'https://private.invalid/incident.mp4')
+
+    def test_continuous_incident_stays_open_until_matching_clear_then_rearms(self):
+        url = '/evidence/recorder/weapon-incident'
+        first = self.headers['X-NETTRA-DETECTION-ID']
+        second = str(uuid4())
+        protocol = {'X-NETTRA-INCIDENT-POLICY': 'continuous-v1'}
+        after_clear = {**protocol, 'X-NETTRA-DETECTION-ID': second}
+        started = datetime.now(timezone.utc)
+        with patch('weapon_api.storage'), patch('weapon_api.now', return_value=started) as clock:
+            bad = self.client.get(url, headers={**self.headers, 'X-NETTRA-RECORDER-TOKEN': 'x' * 20})
+            self.assertEqual(bad.status_code, 401)
+            self.assertIsNone(self.client.get(url, headers=self.headers).json['incident_id'])
+            self.assertEqual(self.upload(**protocol).json['incident_id'], first)
+            self.assertEqual(self.upload(**protocol).json['status'], 'already_accepted')
+            clock.return_value = started + timedelta(seconds=33)
+            self.assertEqual(self.upload(**after_clear).json['status'], 'incident_active')
+            self.assertEqual(self.client.get(url, headers=self.headers).json['incident_id'], first)
+            wrong = self.client.delete(url, headers={**self.headers, 'X-NETTRA-DETECTION-ID': second})
+            self.assertEqual(wrong.json['incident_id'], first)
+            self.assertIsNone(self.client.delete(url, headers=self.headers).json['incident_id'])
+            self.assertEqual(self.upload(**protocol).json['status'], 'already_accepted')
+            self.assertEqual(self.upload(**after_clear).json['incident_id'], second)
+            self.assertEqual(self.client.delete(url, headers=self.headers).json['incident_id'], second)
+        with SessionLocal() as db:
+            self.assertEqual(db.query(Alert).count(), 2)
+            self.assertEqual(db.query(HubAlarmPhoto).count(), 2)
+            self.assertEqual(db.query(AlertEvidence).count(), 2)
+            self.assertEqual(db.query(Esp32Command).count(), 0)

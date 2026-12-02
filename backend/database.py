@@ -248,6 +248,17 @@ class EvidenceRecorder(Base):
     cameras = Column(JSON, nullable=True)
 
 
+class ActiveWeaponIncident(Base):
+    __tablename__ = "active_weapon_incidents"
+
+    serial = Column(String(128), ForeignKey("evidence_recorders.serial", ondelete="CASCADE"), primary_key=True)
+    shop_id = Column(String(128), nullable=False)
+    camera_id = Column(Integer, nullable=False)
+    camera_revision = Column(String(128), nullable=False)
+    model_sha256 = Column(String(64), nullable=False)
+    detection_id = Column(String(36), nullable=False)
+
+
 class HubAlarmPhoto(Base):
     """Independent of recorder leases, so an absent video recorder cannot block photos."""
     __tablename__ = 'hub_alarm_photos'
