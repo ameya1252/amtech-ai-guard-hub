@@ -9,8 +9,8 @@ from PIL import Image
 
 import test_esp32 as fixture
 from database import Alert, Esp32Command, Esp32Hub, HubAlarmPhoto, SessionLocal
-from shop_features_models import ScheduledArmAttempt, ShopFeatures
-from shop_features import disarm_occurrence, expire_scheduled_commands, next_occurrence, report_spans, run_schedule_tick
+from shop_features_models import ScheduledArmAttempt, ShopFeatures, ShopHoursSpan
+from shop_features import disarm_occurrence, expire_scheduled_commands, next_occurrence, report_spans, run_hours_tick, run_schedule_tick
 from types import SimpleNamespace
 
 
@@ -167,6 +167,45 @@ class ShopFeatureTests(unittest.TestCase):
         response = self.client.post('/auth/signup', json=dict(email='outsider@example.com',
                                     password='good-fixture-password', phone_number='+918550991123'))
         self.assertEqual(self.client.get(self.path, headers={'Authorization': f"Bearer {response.json['token']}"}).status_code, 403)
+
+    def test_hours_notices_are_owner_scoped_and_deduplicated(self):
+        day = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        now = day + timedelta(hours=18, minutes=10)
+        policy = {'notify': True, 'grace_minutes': 5, 'weekdays': {'1': {'open': '09:00', 'close': '18:00'}}, 'dates': {}}
+        self.assertEqual(self.settings(hours_enabled=False, hours_policy=policy).status_code, 400)
+        self.assertEqual(self.settings(hours_enabled=True, timezone='UTC', hours_policy=policy).status_code, 200)
+        with SessionLocal() as db:
+            config = db.get(ShopFeatures, self.shop_id)
+            config.hours_policy_since = day
+            hub = db.get(Esp32Hub, 'ESP32-TEST')
+            hub.last_seen_at = now - timedelta(seconds=1)
+            hub.reported_state = {**fixture.STATE, 'shutter_1': 'open'}
+            for start, end, state in [(0, 510, 'closed'), (510, 1090, 'open')]:
+                db.add(ShopHoursSpan(id=uuid4().hex, shop_id=self.shop_id, owner_id=config.owner_id,
+                                    start=day+timedelta(minutes=start), end=min(day+timedelta(minutes=end), hub.last_seen_at),
+                                    shutter_state=state, armed=False))
+            db.commit()
+        run_hours_tick(now)
+        run_hours_tick(now)
+        with SessionLocal() as db:
+            self.assertEqual({x.event_type for x in db.query(Alert).all()}, {'shop-opened-early','shop-still-open'})
+            self.assertEqual(db.query(Alert).count(), 2)
+
+    def test_unknown_coverage_and_holiday_override(self):
+        day = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        now = day + timedelta(hours=19)
+        policy = {'notify': False, 'grace_minutes': 5, 'weekdays': {'1': {'open': '09:00', 'close': '18:00'}}, 'dates': {}}
+        self.assertEqual(self.settings(hours_enabled=True, timezone='UTC', hours_policy=policy).status_code, 200)
+        path = f'/shop/{self.shop_id}/esp32/shop-hours?period=custom&from=2026-12-01&to=2026-12-01'
+        with patch('shop_features.now_utc', return_value=now):
+            result = self.client.get(path, headers=self.auth).json['days'][0]
+            self.assertEqual(result['closing_status'], 'unverified')
+            self.assertEqual(result['timeline'][0]['state'], 'unknown')
+            policy['dates'] = {'2026-12-01': None}
+            self.assertEqual(self.settings(hours_policy=policy).status_code, 200)
+            result = self.client.get(path, headers=self.auth).json['days'][0]
+            self.assertIsNone(result['expected_close'])
+            self.assertIsNone(result['closing_status'])
 
     def test_shutter_reporting_collects_disarmed_transitions_and_excludes_gap(self):
         self.assertEqual(self.settings(hours_enabled=True, shutters=[1, 2], timezone='UTC').status_code, 200)

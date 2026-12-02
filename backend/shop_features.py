@@ -1,4 +1,5 @@
 """Owner-configured ESP32 schedules and observed shutter hours."""
+import hashlib
 import logging
 import os
 import re
@@ -80,8 +81,44 @@ def validate_settings(payload):
         disarm_time = parse_time(disarm_time).strftime('%H:%M')
         if disarm_time == arm_time or disarm_time in exceptions.values():
             raise ValueError('Arm and disarm times must differ.')
+    hours_policy = validate_hours_policy(payload.get('hours_policy'))
+    if hours_policy and hours_policy['notify'] and not hours:
+        raise ValueError('Enable shutter tracking before enabling shop-hours notices.')
     return dict(timezone_name=zone, arm_time=arm_time, disarm_time=disarm_time, weekdays=sorted(days), exceptions=exceptions,
+                hours_policy=hours_policy,
                 schedule_enabled=schedule, hours_enabled=hours, shutters=sorted(shutters))
+
+
+def validate_hours_policy(policy):
+    if policy is None:
+        return None
+    if not isinstance(policy, dict) or type(policy.get('notify')) is not bool:
+        raise ValueError('Choose whether to send shop-hours notices.')
+    grace = policy.get('grace_minutes')
+    if type(grace) is not int or not 0 <= grace <= 120:
+        raise ValueError('Use a grace period between 0 and 120 minutes.')
+    weekly, dates = policy.get('weekdays'), policy.get('dates')
+    if (not isinstance(weekly, dict) or any(key not in '0123456' or len(key) != 1 for key in weekly)
+            or not isinstance(dates, dict) or len(dates) > 32):
+        raise ValueError('Choose weekdays and up to 32 holiday overrides.')
+
+    def window(value):
+        if not isinstance(value, dict):
+            raise ValueError('Provide an opening and closing time.')
+        opens = parse_time(value.get('open'))
+        closes = parse_time(value.get('close'))
+        if opens >= closes:
+            raise ValueError('Choose a closing time later on the same day.')
+        return {'open': opens.strftime('%H:%M'), 'close': closes.strftime('%H:%M')}
+
+    normalized_dates = {}
+    for key, value in dates.items():
+        parse_date(key)
+        normalized_dates[key] = window(value) if value is not None else None
+    if policy['notify'] and not weekly and not any(normalized_dates.values()):
+        raise ValueError('Set expected opening and closing hours before enabling notices.')
+    return dict(notify=policy['notify'], grace_minutes=grace,
+                weekdays={key: window(value) for key, value in weekly.items()}, dates=normalized_dates)
 
 
 def next_occurrence(config, after):
@@ -281,6 +318,17 @@ def start_scheduler():
 
     threading.Thread(target=run, daemon=True, name='esp32-scheduled-arm').start()
 
+    def monitor_hours():
+        wait = threading.Event()
+        while True:
+            try:
+                run_hours_tick()
+            except Exception:
+                LOG.exception('Shop hours monitor pass failed')
+            wait.wait(60)
+
+    threading.Thread(target=monitor_hours, daemon=True, name='esp32-shop-hours').start()
+
 
 def scheduled_dispatch(db, hub, command):
     attempt = db.query(ScheduledArmAttempt).filter_by(command_id=command.id).first()
@@ -381,6 +429,147 @@ def report_spans(rows, day_start, day_end, now):
                 unknown_minutes=round(missing_seconds / 60, 1), armed_after_close=armed_after)
 
 
+def midnight(day, zone):
+    return datetime.combine(day, time(), zone).astimezone(timezone.utc)
+
+
+def expected_hours(policy, day, zone):
+    if not policy:
+        return None, None
+    window = policy['dates'].get(day.isoformat(), policy['weekdays'].get(str(day.weekday())))
+    if not window:
+        return None, None
+    times = []
+    for key in ('open', 'close'):
+        wall = datetime.combine(day, parse_time(window[key]))
+        stamp = wall.replace(tzinfo=zone).astimezone(timezone.utc)
+        if stamp.astimezone(zone).replace(tzinfo=None) != wall:
+            return None, None
+        times.append(stamp)
+    return tuple(times)
+
+
+def collect_report_rows(db, shop, config, hub, start, end):
+    spans = db.query(ShopHoursSpan).filter_by(shop_id=shop.id, owner_id=shop.user_id).filter(
+        ShopHoursSpan.end >= start, ShopHoursSpan.start < end).order_by(ShopHoursSpan.start).all()
+    rows = [(utc(row.start), utc(row.end), row.shutter_state, row.armed) for row in spans]
+    state = (hub.reported_state or {}) if hub else {}
+    marker = state.get(CHECKPOINT)
+    if (config and config.hours_enabled and marker and hub.last_seen_at
+            and marker.get('shop_id') == shop.id and marker.get('since') == iso(config.hours_since)):
+        rows.append((datetime.fromisoformat(marker['start']), utc(hub.last_seen_at),
+                     shutter_state(state, config.shutters), state.get('arm_state') == 'armed'))
+    return rows
+
+
+def hours_exception_status(rows, day, zone, policy, now, observations):
+    opens, closes = expected_hours(policy, day, zone)
+    if opens is None:
+        return dict(expected_open=None, expected_close=None, early_open=False, closing_status=None)
+    grace = timedelta(minutes=policy['grace_minutes'])
+    first = observations['first_open']
+    early = bool(first and datetime.fromisoformat(first) < opens - grace)
+    deadline = closes + grace
+    status = 'pending'
+    if now >= deadline:
+        # A later closure alone cannot prove what the shutters were doing at the deadline.
+        at_deadline = next((state for start, end, state, _ in rows if start <= deadline < end), None)
+        if at_deadline == 'open':
+            status = 'late'
+        elif at_deadline == 'closed':
+            status = 'on_time'
+        else:
+            status = 'unverified'
+    return dict(expected_open=iso(opens), expected_close=iso(closes), early_open=early, closing_status=status)
+
+
+def shop_day_timeline(rows, start, end, now):
+    cursor, intervals = start, []
+
+    def add(left, right, state):
+        if right <= left:
+            return
+        if intervals and intervals[-1]['state'] == state:
+            intervals[-1]['end'] = iso(right)
+        else:
+            intervals.append(dict(start=iso(left), end=iso(right), state=state))
+
+    end = min(end, now)
+    for left, right, state, _ in rows:
+        if left >= end:
+            break
+        if right <= cursor:
+            continue
+        add(cursor, min(left, end), 'unknown')
+        cursor = max(cursor, left)
+        add(cursor, min(right, end), state)
+        cursor = min(right, end)
+    add(cursor, end, 'unknown')
+    return intervals
+
+
+def run_hours_tick(now=None):
+    now = now or now_utc()
+    with SessionLocal() as db:
+        shops = db.query(ShopFeatures.shop_id, ShopFeatures.hours_policy).filter(
+            ShopFeatures.hours_enabled.is_(True), ShopFeatures.hours_policy.is_not(None),
+        ).all()
+    notified = False
+    for shop_id, policy in shops:
+        if not policy or not policy.get('notify'):
+            continue
+        with SessionLocal() as db:
+            hub = hub_for_shop(db, shop_id, lock=True)
+            shop = db.get(Shop, shop_id)
+            config = active_config(db, shop) if shop else None
+            if not (hub and config and config.hours_policy and config.hours_enabled
+                    and config.hours_policy.get('notify') and config.hours_policy_since):
+                continue
+            zone = ZoneInfo(config.timezone_name)
+            today = now.astimezone(zone).date()
+            policy = config.hours_policy
+            yesterday = today - timedelta(days=1)
+            _, yesterday_close = expected_hours(policy, yesterday, zone)
+            grace = timedelta(minutes=policy['grace_minutes'])
+            day_start = midnight(today, zone)
+            days = [today]
+            if yesterday_close and yesterday_close + grace >= day_start:
+                days.insert(0, yesterday)
+            for day in days:
+                opens, closes = expected_hours(policy, day, zone)
+                if opens is None:
+                    continue
+                start, end = midnight(day, zone), midnight(day + timedelta(days=1), zone)
+                rows = collect_report_rows(db, shop, config, hub, start, max(end, closes + grace + timedelta(seconds=1)))
+                observations = report_spans(rows, start, end, now)
+                result = hours_exception_status(rows, day, zone, policy, now, observations)
+                since = utc(config.hours_policy_since)
+                events = []
+                if day == today and result['early_open']:
+                    events.append(('shop-opened-early', datetime.fromisoformat(observations['first_open'])))
+                last_seen = utc(hub.last_seen_at)
+                age = (now - last_seen).total_seconds() if last_seen else None
+                deadline = closes + grace
+                if (result['closing_status'] == 'late' and age is not None and 0 <= age < heartbeat_timeout(hub)
+                        and shutter_state(hub.reported_state, config.shutters) == 'open'
+                        and all(span['state'] == 'open' for span in shop_day_timeline(rows, deadline, last_seen, now))):
+                    events.append(('shop-still-open', deadline))
+                for event_type, event_at in events:
+                    if event_at < since:
+                        continue
+                    key = hashlib.sha256(f'{event_type}:{shop.id}:{shop.user_id}:{day.isoformat()}'.encode()).hexdigest()
+                    if db.get(Alert, key):
+                        continue
+                    alert = Alert(id=key, shop_id=shop.id, event_type=event_type, timestamp=event_at)
+                    db.add(alert)
+                    db.flush()
+                    enqueue_alarm_pushes(db, alert, shop)
+                    notified = True
+            db.commit()
+    if notified:
+        wake_alarm_pushes()
+
+
 def settings_view(db, shop, config):
     last = db.query(ScheduledArmAttempt).filter_by(shop_id=shop.id, owner_id=shop.user_id).order_by(
         ScheduledArmAttempt.due_at.desc()).first()
@@ -396,6 +585,7 @@ def settings_view(db, shop, config):
         disarm_time=config.disarm_time if config else None,
         next_disarm_at=iso(next_disarm),
         last_attempt=dict(due_at=iso(last.due_at), outcome=last.outcome, reason=last.reason, action=last.action) if last else None,
+        hours_policy=config.hours_policy if config else None,
         scheduler_ready=os.getenv('NETTRA_SCHEDULE_WORKER') == '1',
     )
 
@@ -418,8 +608,11 @@ def register_shop_features(app, auth_required, owned_shop_or_response):
                 payload = request.get_json(silent=True)
                 try:
                     # Older app builds omit the optional disarm field when saving.
-                    if config and isinstance(payload, dict) and 'disarm_time' not in payload:
-                        payload['disarm_time'] = config.disarm_time
+                    if config and isinstance(payload, dict):
+                        payload.setdefault('disarm_time', config.disarm_time)
+                        if 'hours_policy' not in payload and config.hours_policy:
+                            payload['hours_policy'] = {**config.hours_policy,
+                                                       'notify': config.hours_policy['notify'] and payload.get('hours_enabled') is True}
                     changes = validate_settings(payload)
                 except ValueError as exc:
                     return jsonify(ok=False, error=str(exc)), 400
@@ -439,6 +632,9 @@ def register_shop_features(app, auth_required, owned_shop_or_response):
                     raw.hours_since = now_utc() if changes['hours_enabled'] else None
                 schedule_changed = not config or any(getattr(config, key) != changes[key]
                     for key in ('schedule_enabled', 'arm_time', 'disarm_time', 'weekdays', 'exceptions', 'timezone_name'))
+                if not config or any(getattr(config, key) != changes[key]
+                                     for key in ('hours_policy', 'hours_enabled', 'timezone_name', 'shutters')):
+                    raw.hours_policy_since = now_utc() if changes['hours_policy'] else None
                 for key, value in changes.items():
                     setattr(raw, key, value)
                 raw.owner_id, raw.revision = shop.user_id, payload['revision'] + 1
@@ -482,22 +678,25 @@ def register_shop_features(app, auth_required, owned_shop_or_response):
             except (ValueError, OverflowError) as exc:
                 return jsonify(ok=False, error=str(exc)), 400
 
-            def midnight(day):
-                return datetime.combine(day, time(), zone).astimezone(timezone.utc)
-
-            start, end = midnight(first), midnight(last + timedelta(days=1))
-            spans = db.query(ShopHoursSpan).filter_by(shop_id=shop_id, owner_id=shop.user_id).filter(
-                ShopHoursSpan.end >= start, ShopHoursSpan.start < end).order_by(ShopHoursSpan.start).all()
-            rows = [(utc(row.start), utc(row.end), row.shutter_state, row.armed) for row in spans]
-            previous = hub.reported_state or {}
-            marker = previous.get(CHECKPOINT)
-            if config and config.hours_enabled and marker and marker.get('shop_id') == shop_id and marker.get('since') == iso(config.hours_since):
-                rows.append((datetime.fromisoformat(marker['start']), utc(hub.last_seen_at),
-                             shutter_state(previous, config.shutters), previous.get('arm_state') == 'armed'))
-            db.commit()  # Release the hub before segment calculations.
+            start, end = midnight(first, zone), midnight(last + timedelta(days=1), zone)
+            rows = collect_report_rows(db, shop, config, hub, start, end + timedelta(hours=2))
+            policy = config.hours_policy if config else None
+            missed = db.query(ScheduledArmAttempt.due_at).filter_by(
+                shop_id=shop.id, owner_id=shop.user_id, action='arm',
+            ).filter(ScheduledArmAttempt.due_at >= start, ScheduledArmAttempt.due_at < end,
+                     ScheduledArmAttempt.outcome.in_(('skipped', 'rejected', 'expired'))).all()
+            missed_days = {utc(stamp).astimezone(zone).date() for (stamp,) in missed}
+            db.commit()
             days = []
             for offset in range((last - first).days + 1):
                 day = first + timedelta(days=offset)
-                days.append(dict(date=day.isoformat(), **report_spans(rows, midnight(day), midnight(day + timedelta(days=1)), now)))
+                start = midnight(day, zone)
+                end = midnight(day + timedelta(days=1), zone)
+                observations = report_spans(rows, start, end, now)
+                item = dict(date=day.isoformat(), day_start=iso(start), day_end=iso(end), missed_arm=day in missed_days, **observations,
+                            **hours_exception_status(rows, day, zone, policy, now, observations))
+                if first == last or period == 'week':
+                    item['timeline'] = shop_day_timeline(rows, start, end, now)
+                days.append(item)
             return jsonify(ok=True, timezone=zone.key, enabled=bool(config and config.hours_enabled),
                            from_date=first.isoformat(), to_date=last.isoformat(), days=days)

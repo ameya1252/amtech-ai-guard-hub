@@ -1527,7 +1527,7 @@ def media_upload_url(shop_id):
 def alerts(shop_id):
     db = SessionLocal()
     try:
-        _, error_response = owned_shop_or_response(db, shop_id)
+        shop, error_response = owned_shop_or_response(db, shop_id)
         if error_response:
             return error_response
 
@@ -1545,7 +1545,13 @@ def alerts(shop_id):
             value['evidence'] = by_alert.get(row.id, [])
             value['has_thumbnail'] = any(item.get('has_thumbnail') for item in value['evidence'])
             result.append(value)
-        response = jsonify({"ok": True, "shop_id": shop_id, "alerts": result})
+        from shop_features import active_config
+        config = active_config(db, shop)
+        hub = hub_for_shop(db, shop_id) if not config else None
+        payload = {"ok": True, "shop_id": shop_id, "alerts": result}
+        if config or hub:
+            payload['timezone'] = config.timezone_name if config else 'Asia/Kolkata'
+        response = jsonify(payload)
         response.headers['Cache-Control'] = 'private, no-store'
         return response
     finally:

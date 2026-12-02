@@ -16,6 +16,8 @@ class ShopFeatures(Base):
     hours_enabled = Column(Boolean, nullable=False)
     shutters = Column(JSON, nullable=False)
     hours_since = Column(DateTime(timezone=True))
+    hours_policy = Column(JSON(none_as_null=True))
+    hours_policy_since = Column(DateTime(timezone=True))
     next_arm_at = Column(DateTime(timezone=True), index=True)
     disarm_time = Column(String(5))
     next_disarm_at = Column(DateTime(timezone=True), index=True)

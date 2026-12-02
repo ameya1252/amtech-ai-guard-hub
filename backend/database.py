@@ -394,6 +394,7 @@ def run_migrations():
     schedule_columns = {
         'esp32_shop_features': {
             'disarm_time': 'VARCHAR(5)', 'next_disarm_at': 'TIMESTAMP WITH TIME ZONE', 'paired_arm_id': 'VARCHAR(128)',
+            'hours_policy': 'JSON', 'hours_policy_since': 'TIMESTAMP WITH TIME ZONE',
         },
         'esp32_scheduled_arm_attempts': {
             'action': "VARCHAR(8) NOT NULL DEFAULT 'arm'", 'paired_arm_id': 'VARCHAR(128)',

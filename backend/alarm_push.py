@@ -77,7 +77,11 @@ def deliver_pending_alarm_pushes(send_push, limit=20):
                        "body": f"{label} at {shop.shop_name}. Check the hub's current status.",
                        "sound": "default", "channelId": "alerts", "priority": "high",
                        "data": {"shop_id": shop.id, "alert_id": alert.id, "event_type": alert.event_type}}
-            if alert.event_type.startswith("possible-handgun-"):
+            if alert.event_type in ("shop-opened-early", "shop-still-open"):
+                title = "Shop opened early" if alert.event_type == "shop-opened-early" else "Shop still open"
+                message.update(title=title, body=f"{shop.shop_name}. Review the shutter status in Nettra.",
+                               priority="normal")
+            elif alert.event_type.startswith("possible-handgun-"):
                 message.update(title="Nettra security advisory", body="Open Nettra to review a camera advisory.",
                                sound=None, channelId="security-advisories", priority="normal")
             elif alert.event_type in ("scheduled-arm-missed", "scheduled-disarm-missed"):
