@@ -1,6 +1,8 @@
 import os
+import base64
 import hashlib
 import hmac
+import json
 import secrets
 import threading
 import time
@@ -15,7 +17,7 @@ import requests
 from flask import Flask, g, jsonify, request
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
-from sqlalchemy import text, or_
+from sqlalchemy import text, or_, tuple_
 from sqlalchemy.exc import IntegrityError
 
 from database import (
@@ -1522,40 +1524,103 @@ def media_upload_url(shop_id):
         db.close()
 
 
+def alert_rows_payload(db, rows):
+    from evidence_api import describe_alerts
+
+    evidence = describe_alerts(db, [row.id for row in rows])
+    result = []
+    for row in rows:
+        value = alert_to_dict(row)
+        value['evidence'] = evidence.get(row.id, [])
+        value['has_thumbnail'] = any(item.get('has_thumbnail') for item in value['evidence'])
+        result.append(value)
+    return result
+
+
+def alert_cursor(shop_id, view, row):
+    stamp = row.timestamp if row.timestamp.tzinfo else row.timestamp.replace(tzinfo=timezone.utc)
+    return base64.urlsafe_b64encode(json.dumps([shop_id, view, stamp.isoformat(), row.id]).encode()).decode()
+
+
+def decode_alert_cursor(encoded, shop_id, view):
+    if not encoded or len(encoded) > 768:
+        raise ValueError('Invalid activity cursor')
+    cursor_shop, cursor_view, stamp, alert_id = json.loads(
+        base64.b64decode(encoded, altchars=b'-_', validate=True),
+    )
+    if (cursor_shop != shop_id or cursor_view != view or not isinstance(stamp, str)
+            or not isinstance(alert_id, str) or not 1 <= len(alert_id) <= 128):
+        raise ValueError('Invalid activity cursor')
+    timestamp = datetime.fromisoformat(stamp)
+    if timestamp.tzinfo is None:
+        raise ValueError('Invalid activity cursor')
+    return timestamp, alert_id
+
+
 @app.get("/alerts/<shop_id>")
 @auth_required
 def alerts(shop_id):
-    db = SessionLocal()
-    try:
+    with SessionLocal() as db:
         shop, error_response = owned_shop_or_response(db, shop_id)
         if error_response:
             return error_response
+        query = db.query(Alert).filter(Alert.shop_id == shop_id)
+        view = request.args.get('view', 'all')
+        if view == 'alerts':
+            query = query.filter(or_(
+                Alert.event_type.startswith('intrusion'), Alert.event_type.startswith('shutter'),
+                Alert.event_type.in_(('smoke', 'panic', 'scheduled-arm-missed', 'scheduled-disarm-missed',
+                                      'shop-opened-early', 'shop-still-open',
+                                      *(f'camera-interference-{n}' for n in range(1, 5)))),
+            ))
+        elif view == 'system':
+            query = query.filter(Alert.event_type.in_(('armed', 'disarmed', 'test')))
+        elif view != 'all':
+            return jsonify(ok=False, error='Invalid activity filter'), 400
 
-        alert_rows = (
-            db.query(Alert)
-            .filter(Alert.shop_id == shop_id)
-            .order_by(Alert.timestamp.desc())
-            .all()
-        )
-        from evidence_api import describe_alerts
-        by_alert = describe_alerts(db, [row.id for row in alert_rows])
-        result = []
-        for row in alert_rows:
-            value = alert_to_dict(row)
-            value['evidence'] = by_alert.get(row.id, [])
-            value['has_thumbnail'] = any(item.get('has_thumbnail') for item in value['evidence'])
-            result.append(value)
+        limit_arg, cursor = request.args.get('limit'), request.args.get('cursor')
+        limit = None
+        try:
+            if limit_arg is not None or cursor is not None:
+                limit = int(limit_arg) if limit_arg is not None else 24
+                if not 1 <= limit <= 100:
+                    raise ValueError('Invalid activity limit')
+            if cursor is not None:
+                query = query.filter(tuple_(Alert.timestamp, Alert.id) < decode_alert_cursor(cursor, shop_id, view))
+        except (ValueError, TypeError, OverflowError):
+            return jsonify(ok=False, error='Invalid activity page'), 400
+
+        query = query.order_by(Alert.timestamp.desc(), Alert.id.desc())
+        rows = query.limit(limit + 1).all() if limit else query.all()
+        next_cursor = None
+        if limit and len(rows) > limit:
+            rows = rows[:limit]
+            next_cursor = alert_cursor(shop_id, view, rows[-1])
+        payload = dict(ok=True, shop_id=shop_id, alerts=alert_rows_payload(db, rows))
+        if limit:
+            payload['next_cursor'] = next_cursor
         from shop_features import active_config
         config = active_config(db, shop)
-        hub = hub_for_shop(db, shop_id) if not config else None
-        payload = {"ok": True, "shop_id": shop_id, "alerts": result}
-        if config or hub:
+        if config or hub_for_shop(db, shop_id):
             payload['timezone'] = config.timezone_name if config else 'Asia/Kolkata'
         response = jsonify(payload)
         response.headers['Cache-Control'] = 'private, no-store'
         return response
-    finally:
-        db.close()
+
+
+@app.get("/alerts/<shop_id>/<alert_id>")
+@auth_required
+def alert_detail(shop_id, alert_id):
+    with SessionLocal() as db:
+        _, error_response = owned_shop_or_response(db, shop_id)
+        if error_response:
+            return error_response
+        alert = db.query(Alert).filter_by(id=alert_id, shop_id=shop_id).first()
+        if alert is None:
+            return jsonify(ok=False, error='Alert not found'), 404
+        response = jsonify(ok=True, alert=alert_rows_payload(db, [alert])[0])
+        response.headers['Cache-Control'] = 'private, no-store'
+        return response
 
 
 @app.get("/health")

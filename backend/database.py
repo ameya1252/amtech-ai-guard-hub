@@ -414,6 +414,8 @@ def run_migrations():
         if inspector.has_table('esp32_shop_features'):
             connection.execute(text("CREATE INDEX IF NOT EXISTS ix_esp32_shop_features_next_disarm_at "
                                     "ON esp32_shop_features (next_disarm_at)"))
+        connection.execute(text("CREATE INDEX IF NOT EXISTS ix_alerts_shop_timestamp_id "
+                                "ON alerts (shop_id, timestamp DESC, id DESC)"))
         connection.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS uq_devices_shop_id ON devices (shop_id)"))
         connection.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS uq_cameras_camera_serial ON cameras (camera_serial)"))
 
