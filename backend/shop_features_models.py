@@ -17,6 +17,9 @@ class ShopFeatures(Base):
     shutters = Column(JSON, nullable=False)
     hours_since = Column(DateTime(timezone=True))
     next_arm_at = Column(DateTime(timezone=True), index=True)
+    disarm_time = Column(String(5))
+    next_disarm_at = Column(DateTime(timezone=True), index=True)
+    paired_arm_id = Column(String(128))
 
 
 class ScheduledArmAttempt(Base):
@@ -29,6 +32,8 @@ class ScheduledArmAttempt(Base):
     command_id = Column(String(128), ForeignKey('esp32_commands.id'), unique=True)
     outcome = Column(String(24), nullable=False, index=True)
     reason = Column(String(512))
+    action = Column(String(8), nullable=False, default='arm', server_default='arm')
+    paired_arm_id = Column(String(128))
 
 
 class ShopHoursSpan(Base):

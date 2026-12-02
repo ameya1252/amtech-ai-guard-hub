@@ -80,10 +80,11 @@ def deliver_pending_alarm_pushes(send_push, limit=20):
             if alert.event_type.startswith("possible-handgun-"):
                 message.update(title="Nettra security advisory", body="Open Nettra to review a camera advisory.",
                                sound=None, channelId="security-advisories", priority="normal")
-            elif alert.event_type == "scheduled-arm-missed":
+            elif alert.event_type in ("scheduled-arm-missed", "scheduled-disarm-missed"):
                 from shop_features_models import ScheduledArmAttempt
                 attempt = db.get(ScheduledArmAttempt, alert.id)
-                message.update(title="Scheduled Arm did not complete",
+                action = "Disarm" if alert.event_type == "scheduled-disarm-missed" else "Arm"
+                message.update(title=f"Scheduled {action} did not complete",
                                body=(attempt.reason if attempt else None) or "Check the hub and review Scheduled Arm in Nettra.")
             token_id, token_value = token.id, token.expo_push_token
 

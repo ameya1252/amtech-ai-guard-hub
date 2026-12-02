@@ -9,8 +9,8 @@ from PIL import Image
 
 import test_esp32 as fixture
 from database import Alert, Esp32Command, Esp32Hub, HubAlarmPhoto, SessionLocal
-from shop_features_models import ScheduledArmAttempt
-from shop_features import expire_scheduled_commands, next_occurrence, report_spans, run_schedule_tick
+from shop_features_models import ScheduledArmAttempt, ShopFeatures
+from shop_features import disarm_occurrence, expire_scheduled_commands, next_occurrence, report_spans, run_schedule_tick
 from types import SimpleNamespace
 
 
@@ -28,10 +28,9 @@ class ShopFeatureTests(unittest.TestCase):
         initial = self.client.get(self.path, headers=self.auth).json['settings']
         return self.client.put(self.path, headers=self.auth, json={**initial, **changes})
 
-    def due_attempt(self, due=None, last_seen=None):
-        from shop_features_models import ShopFeatures
+    def due_attempt(self, due=None, last_seen=None, **options):
         now = datetime.now(timezone.utc)
-        self.assertEqual(self.settings(schedule_enabled=True, weekdays=list(range(7))).status_code, 200)
+        self.assertEqual(self.settings(schedule_enabled=True, weekdays=list(range(7)), **options).status_code, 200)
         with SessionLocal() as db:
             db.get(ShopFeatures, self.shop_id).next_arm_at = due or now - timedelta(seconds=1)
             if last_seen:
@@ -56,6 +55,63 @@ class ShopFeatureTests(unittest.TestCase):
             self.assertEqual(db.get(ScheduledArmAttempt, attempt.id).outcome, 'applied')
             self.assertEqual(db.query(Esp32Command).count(), 1)
             self.assertEqual(db.query(Alert).count(), 0)
+
+    def confirm_scheduled_arm(self):
+        attempt = self.due_attempt(disarm_time='07:00')
+        command = self.sync().json['command']
+        self.assertEqual(command['id'], attempt.command_id)
+        armed = {**fixture.STATE, 'arm_state': 'armed'}
+        self.assertEqual(self.sync(armed, ack={'id': command['id'], 'status': 'applied'}).status_code, 200)
+        run_schedule_tick()
+        return armed
+
+    def make_disarm_due(self):
+        with SessionLocal() as db:
+            settings = db.get(ShopFeatures, self.shop_id)
+            self.assertIsNotNone(settings.paired_arm_id)
+            settings.next_disarm_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+            db.commit()
+        run_schedule_tick()
+
+    def test_disarm_ends_a_confirmed_scheduled_arm(self):
+        armed = self.confirm_scheduled_arm()
+        self.make_disarm_due()
+        command = self.sync(armed).json['command']
+        self.assertEqual(command['name'], 'disarm')
+        self.assertEqual(self.sync(ack={'id': command['id'], 'status': 'applied'}).status_code, 200)
+        run_schedule_tick()
+        run_schedule_tick()
+        with SessionLocal() as db:
+            attempt = db.query(ScheduledArmAttempt).filter_by(action='disarm').one()
+            self.assertEqual(attempt.outcome, 'applied')
+            self.assertEqual(db.query(Esp32Command).count(), 2)
+            self.assertEqual(db.query(Alert).count(), 0)
+
+    def test_disarm_skips_a_manual_rearm(self):
+        armed = self.confirm_scheduled_arm()
+        self.sync()
+        self.sync(armed)
+        self.make_disarm_due()
+        self.assertIsNone(self.sync(armed).json['command'])
+        with SessionLocal() as db:
+            self.assertEqual(db.query(Esp32Command).count(), 1)
+            self.assertEqual(db.query(Alert).filter_by(event_type='scheduled-disarm-missed').count(), 1)
+
+    def test_disarm_dispatch_respects_an_active_siren(self):
+        armed = self.confirm_scheduled_arm()
+        self.make_disarm_due()
+        self.assertIsNone(self.sync({**armed, 'siren_active': True, 'siren_owner': 'smoke'}).json['command'])
+        run_schedule_tick()
+        with SessionLocal() as db:
+            self.assertEqual(db.query(ScheduledArmAttempt).filter_by(action='disarm').one().outcome, 'rejected')
+            self.assertEqual(db.query(Alert).filter_by(event_type='scheduled-disarm-missed').count(), 1)
+
+    def test_old_client_preserves_disarm_time(self):
+        self.assertEqual(self.settings(disarm_time='21:00').status_code, 400)
+        initial = self.settings(disarm_time='07:00').json['settings']
+        initial.pop('disarm_time')
+        response = self.client.put(self.path, headers=self.auth, json={**initial, 'hours_enabled': True})
+        self.assertEqual(response.json['settings']['disarm_time'], '07:00')
 
     def test_offline_attempt_skips_does_not_catch_up_and_alerts_once(self):
         attempt = self.due_attempt(last_seen=datetime.now(timezone.utc)-timedelta(minutes=3))
@@ -155,6 +211,13 @@ class TimeRulesTests(unittest.TestCase):
         self.assertEqual(next_occurrence(config, fall).day, 2)
         config.exceptions = {'2026-11-02': None, '2026-11-03': '23:59'}
         self.assertEqual(next_occurrence(config, fall), datetime(2026, 11, 4, 7, 59, tzinfo=timezone.utc))
+
+    def test_friday_arm_can_end_saturday_even_with_friday_only(self):
+        config = SimpleNamespace(schedule_enabled=True, timezone_name='UTC', weekdays=[4],
+                                 arm_time='21:00', disarm_time='07:00', exceptions={})
+        friday = datetime(2026, 12, 4, tzinfo=timezone.utc)
+        arm = next_occurrence(config, friday)
+        self.assertEqual(disarm_occurrence(config, arm), friday + timedelta(days=1, hours=7))
 
     def test_overnight_open_time_and_gap_are_not_fake_transitions(self):
         day = datetime(2026, 1, 1, tzinfo=timezone.utc)

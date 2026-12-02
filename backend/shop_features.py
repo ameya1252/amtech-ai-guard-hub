@@ -19,6 +19,7 @@ DELIVERY_WINDOW = timedelta(seconds=30)
 HISTORY_CHUNK = timedelta(minutes=5)
 HISTORY_RETENTION = timedelta(days=400)
 CHECKPOINT = '_hours_checkpoint'
+SCHEDULED_ARM = '_schedule_arm_command'
 
 
 def now_utc():
@@ -74,7 +75,12 @@ def validate_settings(payload):
         parse_date(day)
         if override is not None:
             parse_time(override)
-    return dict(timezone_name=zone, arm_time=arm_time, weekdays=sorted(days), exceptions=exceptions,
+    disarm_time = payload.get('disarm_time')
+    if disarm_time is not None:
+        disarm_time = parse_time(disarm_time).strftime('%H:%M')
+        if disarm_time == arm_time or disarm_time in exceptions.values():
+            raise ValueError('Arm and disarm times must differ.')
+    return dict(timezone_name=zone, arm_time=arm_time, disarm_time=disarm_time, weekdays=sorted(days), exceptions=exceptions,
                 schedule_enabled=schedule, hours_enabled=hours, shutters=sorted(shutters))
 
 
@@ -97,13 +103,42 @@ def next_occurrence(config, after):
     return None
 
 
+def disarm_occurrence(config, effective_arm):
+    zone = ZoneInfo(config.timezone_name)
+    local_arm = effective_arm.astimezone(zone)
+    end = parse_time(config.disarm_time)
+    day = local_arm.date()
+    if end <= local_arm.time():
+        day += timedelta(days=1)
+    wall = datetime.combine(day, end)
+    occurrence = wall.replace(tzinfo=zone, fold=0).astimezone(timezone.utc)
+    # Leave the hub armed if the local disarm time does not occur.
+    return occurrence if occurrence.astimezone(zone).replace(tzinfo=None) == wall else None
+
+
+def retain_scheduled_arm(db, hub, previous, previous_seen, applied):
+    state = hub.reported_state
+    if state.get('arm_state') != 'armed' or state.get('force_armed'):
+        return
+    if applied and applied.name in ('arm', 'arm_force', 'disarm'):
+        if applied.name == 'arm':
+            attempt = db.query(ScheduledArmAttempt).filter_by(command_id=applied.id, action='arm').first()
+            if attempt and attempt.shop_id == hub.shop_id:
+                state[SCHEDULED_ARM] = applied.id
+        return
+    if (previous and previous_seen and previous.get(SCHEDULED_ARM)
+            and previous.get('boot_id') == state.get('boot_id')
+            and utc(hub.last_seen_at) - utc(previous_seen) < timedelta(seconds=heartbeat_timeout(hub))):
+        state[SCHEDULED_ARM] = previous[SCHEDULED_ARM]
+
+
 def active_config(db, shop):
     config = db.get(ShopFeatures, shop.id)
     return config if config and config.owner_id == shop.user_id else None
 
 
 def mark_schedule_failure(db, shop, attempt):
-    alert = Alert(id=attempt.id, shop_id=shop.id, event_type='scheduled-arm-missed', timestamp=now_utc())
+    alert = Alert(id=attempt.id, shop_id=shop.id, event_type=f'scheduled-{attempt.action}-missed', timestamp=now_utc())
     db.add(alert)
     db.flush()
     enqueue_alarm_pushes(db, alert, shop)
@@ -111,56 +146,19 @@ def mark_schedule_failure(db, shop, attempt):
 
 def run_schedule_tick(now=None):
     now = now or now_utc()
+    notified = False
+    for action, column in (('disarm', ShopFeatures.next_disarm_at), ('arm', ShopFeatures.next_arm_at)):
+        with SessionLocal() as db:
+            due = db.query(ShopFeatures.shop_id).filter(
+                ShopFeatures.schedule_enabled.is_(True), column <= now,
+            ).order_by(column).limit(100).all()
+        for (shop_id,) in due:
+            notified |= run_schedule_attempt(shop_id, now, action, column.key)
+
     with SessionLocal() as db:
-        due = db.query(ShopFeatures.shop_id).filter(
-            ShopFeatures.schedule_enabled.is_(True), ShopFeatures.next_arm_at <= now,
-        ).order_by(ShopFeatures.next_arm_at).limit(100).all()
         pending = db.query(ScheduledArmAttempt.id).filter_by(outcome='pending').order_by(
             ScheduledArmAttempt.due_at,
         ).limit(100).all()
-    notified = False
-    for (shop_id,) in due:
-        with SessionLocal() as db:
-            hub = hub_for_shop(db, shop_id, lock=True)
-            config = db.query(ShopFeatures).filter_by(shop_id=shop_id).with_for_update().first()
-            shop = db.get(Shop, shop_id)
-            if not config or not shop or not config.schedule_enabled or not config.next_arm_at or utc(config.next_arm_at) > now:
-                continue
-            if not shop.user_id or config.owner_id != shop.user_id:
-                config.schedule_enabled, config.next_arm_at = False, None
-                db.commit()
-                continue
-            due_at = utc(config.next_arm_at)
-            config.next_arm_at = next_occurrence(config, now)
-            attempt = ScheduledArmAttempt(id=uuid4().hex, shop_id=shop_id, owner_id=shop.user_id,
-                                          due_at=due_at, outcome='skipped')
-            db.add(attempt)
-            state = (hub.reported_state or {}) if hub else {}
-            if now >= due_at + DELIVERY_WINDOW:
-                attempt.reason = 'The scheduled window passed while the service was unavailable.'
-            elif not hub or not hub.last_seen_at or not 0 <= (now - utc(hub.last_seen_at)).total_seconds() < heartbeat_timeout(hub):
-                attempt.reason = 'The hub was offline at the scheduled time.'
-            elif state.get('arm_state') == 'armed':
-                attempt.outcome, attempt.reason = 'already_armed', 'The hub was already armed.'
-            elif state.get('arm_state') != 'disarmed' or state.get('siren_active'):
-                attempt.reason = 'The hub was busy or an alarm was active.'
-            else:
-                expire_commands(db, hub.serial, now)
-                busy = db.query(Esp32Command.id).filter(Esp32Command.serial == hub.serial,
-                                                       Esp32Command.status.in_(ACTIVE)).first()
-                if busy:
-                    attempt.reason = 'Another command was awaiting confirmation.'
-                else:
-                    command = Esp32Command(id=uuid4().hex, serial=hub.serial, name='arm', status='queued',
-                                          created_at=now, expires_at=due_at + DELIVERY_WINDOW)
-                    db.add(command)
-                    db.flush()
-                    attempt.command_id, attempt.outcome = command.id, 'pending'
-            if attempt.outcome == 'skipped':
-                mark_schedule_failure(db, shop, attempt)
-                notified = True
-            db.commit()
-
     for (attempt_id,) in pending:
         with SessionLocal() as db:
             attempt = db.query(ScheduledArmAttempt).filter_by(id=attempt_id).with_for_update().first()
@@ -174,6 +172,10 @@ def run_schedule_tick(now=None):
                 continue
             attempt.outcome = command.status if command else 'expired'
             attempt.reason = command.reason if command else 'No confirmation from hub.'
+            if attempt.action == 'arm' and attempt.outcome != 'applied':
+                db.query(ShopFeatures).filter_by(shop_id=attempt.shop_id, paired_arm_id=attempt.command_id).update(
+                    {ShopFeatures.next_disarm_at: None, ShopFeatures.paired_arm_id: None},
+                )
             shop = db.get(Shop, attempt.shop_id)
             if attempt.outcome not in ('applied', 'cancelled') and shop and shop.user_id == attempt.owner_id:
                 mark_schedule_failure(db, shop, attempt)
@@ -181,6 +183,64 @@ def run_schedule_tick(now=None):
             db.commit()
     if notified:
         wake_alarm_pushes()
+
+
+def run_schedule_attempt(shop_id, now, action, due_field):
+    with SessionLocal() as db:
+        hub = hub_for_shop(db, shop_id, lock=True)
+        config = db.query(ShopFeatures).filter_by(shop_id=shop_id).with_for_update().first()
+        shop = db.get(Shop, shop_id)
+        due_at = getattr(config, due_field) if config and config.schedule_enabled else None
+        if not shop or not due_at or utc(due_at) > now:
+            return False
+        if not shop.user_id or config.owner_id != shop.user_id:
+            config.schedule_enabled = False
+            config.next_arm_at = config.next_disarm_at = config.paired_arm_id = None
+            db.commit()
+            return False
+
+        due_at = utc(due_at)
+        attempt = ScheduledArmAttempt(id=uuid4().hex, shop_id=shop_id, owner_id=shop.user_id,
+                                      due_at=due_at, outcome='skipped', action=action)
+        if action == 'disarm':
+            attempt.paired_arm_id = config.paired_arm_id
+            config.next_disarm_at = config.paired_arm_id = None
+        else:
+            config.next_arm_at = next_occurrence(config, now)
+        db.add(attempt)
+        state = (hub.reported_state or {}) if hub else {}
+        if now >= due_at + DELIVERY_WINDOW:
+            attempt.reason = 'The scheduled window passed while the service was unavailable.'
+        elif not hub or not hub.last_seen_at or not 0 <= (now - utc(hub.last_seen_at)).total_seconds() < heartbeat_timeout(hub):
+            attempt.reason = 'The hub was offline at the scheduled time.'
+        elif action == 'arm' and state.get('arm_state') == 'armed':
+            attempt.outcome, attempt.reason = 'already_armed', 'The hub was already armed.'
+        elif action == 'disarm' and state.get('arm_state') == 'disarmed':
+            attempt.outcome, attempt.reason = 'already_disarmed', 'The hub was already disarmed.'
+        elif state.get('siren_active') or state.get('arm_state') != ('armed' if action == 'disarm' else 'disarmed'):
+            attempt.reason = 'The hub was busy or an alarm was active.'
+        elif action == 'disarm' and (not attempt.paired_arm_id or state.get(SCHEDULED_ARM) != attempt.paired_arm_id):
+            attempt.reason = 'The hub could not confirm this was the scheduled arming session.'
+        else:
+            expire_commands(db, hub.serial, now)
+            busy = db.query(Esp32Command.id).filter(Esp32Command.serial == hub.serial,
+                                                   Esp32Command.status.in_(ACTIVE)).first()
+            if busy:
+                attempt.reason = 'Another command was awaiting confirmation.'
+            else:
+                command = Esp32Command(id=uuid4().hex, serial=hub.serial, name=action, status='queued',
+                                      created_at=now, expires_at=due_at + DELIVERY_WINDOW)
+                db.add(command)
+                db.flush()
+                attempt.command_id, attempt.outcome = command.id, 'pending'
+                if action == 'arm' and config.disarm_time:
+                    config.next_disarm_at = disarm_occurrence(config, due_at)
+                    config.paired_arm_id = command.id if config.next_disarm_at else None
+        failed = attempt.outcome == 'skipped'
+        if failed:
+            mark_schedule_failure(db, shop, attempt)
+        db.commit()
+        return failed
 
 
 def expire_scheduled_commands(now):
@@ -230,8 +290,14 @@ def scheduled_dispatch(db, hub, command):
     if not shop or shop.id != attempt.shop_id or shop.user_id != attempt.owner_id:
         command.status, command.reason, command.completed_at = 'cancelled', 'Site ownership changed.', now_utc()
         return False
-    if command.status == 'queued' and ((hub.reported_state or {}).get('arm_state') != 'disarmed'
-                                        or (hub.reported_state or {}).get('siren_active')):
+    state = hub.reported_state or {}
+    if attempt.action == 'disarm' and (
+            state.get('arm_state') != 'armed' or state.get('siren_active')
+            or not attempt.paired_arm_id or state.get(SCHEDULED_ARM) != attempt.paired_arm_id):
+        command.status, command.reason, command.completed_at = 'rejected', 'Scheduled disarm was no longer safe to dispatch.', now_utc()
+        return False
+    if attempt.action == 'arm' and command.status == 'queued' and (
+            state.get('arm_state') != 'disarmed' or state.get('siren_active')):
         command.status, command.reason, command.completed_at = 'rejected', 'The hub became busy before dispatch.', now_utc()
         return False
     if now_utc() >= utc(attempt.due_at) + DELIVERY_WINDOW:
@@ -318,13 +384,18 @@ def report_spans(rows, day_start, day_end, now):
 def settings_view(db, shop, config):
     last = db.query(ScheduledArmAttempt).filter_by(shop_id=shop.id, owner_id=shop.user_id).order_by(
         ScheduledArmAttempt.due_at.desc()).first()
+    next_disarm = config.next_disarm_at if config else None
+    if config and config.schedule_enabled and config.disarm_time and not next_disarm and config.next_arm_at:
+        next_disarm = disarm_occurrence(config, utc(config.next_arm_at))
     return dict(
         revision=config.revision if config else 0, timezone=config.timezone_name if config else 'Asia/Kolkata',
         schedule_enabled=bool(config and config.schedule_enabled), arm_time=config.arm_time if config else '21:00',
         weekdays=config.weekdays if config else [], exceptions=config.exceptions if config else {},
         hours_enabled=bool(config and config.hours_enabled), shutters=config.shutters if config else [1],
         next_arm_at=iso(config.next_arm_at) if config else None,
-        last_attempt=dict(due_at=iso(last.due_at), outcome=last.outcome, reason=last.reason) if last else None,
+        disarm_time=config.disarm_time if config else None,
+        next_disarm_at=iso(next_disarm),
+        last_attempt=dict(due_at=iso(last.due_at), outcome=last.outcome, reason=last.reason, action=last.action) if last else None,
         scheduler_ready=os.getenv('NETTRA_SCHEDULE_WORKER') == '1',
     )
 
@@ -346,6 +417,9 @@ def register_shop_features(app, auth_required, owned_shop_or_response):
                     return jsonify(ok=False, error='Settings payload too large.'), 413
                 payload = request.get_json(silent=True)
                 try:
+                    # Older app builds omit the optional disarm field when saving.
+                    if config and isinstance(payload, dict) and 'disarm_time' not in payload:
+                        payload['disarm_time'] = config.disarm_time
                     changes = validate_settings(payload)
                 except ValueError as exc:
                     return jsonify(ok=False, error=str(exc)), 400
@@ -364,12 +438,13 @@ def register_shop_features(app, auth_required, owned_shop_or_response):
                         append_span(db, config, datetime.fromisoformat(marker['start']), utc(hub.last_seen_at), hub.reported_state)
                     raw.hours_since = now_utc() if changes['hours_enabled'] else None
                 schedule_changed = not config or any(getattr(config, key) != changes[key]
-                    for key in ('schedule_enabled', 'arm_time', 'weekdays', 'exceptions', 'timezone_name'))
+                    for key in ('schedule_enabled', 'arm_time', 'disarm_time', 'weekdays', 'exceptions', 'timezone_name'))
                 for key, value in changes.items():
                     setattr(raw, key, value)
                 raw.owner_id, raw.revision = shop.user_id, payload['revision'] + 1
                 if schedule_changed:
                     raw.next_arm_at = next_occurrence(raw, now_utc())
+                    raw.next_disarm_at = raw.paired_arm_id = None
                     attempts = db.query(Esp32Command).join(ScheduledArmAttempt, ScheduledArmAttempt.command_id == Esp32Command.id).filter(
                         ScheduledArmAttempt.shop_id == shop_id, Esp32Command.status == 'queued').all()
                     for command in attempts:

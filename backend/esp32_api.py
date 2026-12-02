@@ -89,7 +89,7 @@ def status_dict(db, shop, hub):
         "heartbeat_timeout_seconds":heartbeat_timeout(hub), "status_revision":state.get("_status_revision",0), "hub_online": online(hub), "last_seen_at": utc(hub.last_seen_at).isoformat() if hub.last_seen_at else None,
         "battery_level": None, "pending_command": pending.name if pending else None,
         "pending_command_id": pending.id if pending else None,
-        "last_command": command_dict(latest), **{k: v for k, v in state.items() if k not in ("arm_state", "_status_revision", "_hours_checkpoint")},
+        "last_command": command_dict(latest), **{k: v for k, v in state.items() if k not in ("arm_state", "_status_revision", "_hours_checkpoint", "_schedule_arm_command")},
     }
 
 
@@ -359,6 +359,7 @@ def register_esp32_routes(app, auth_required, owned_shop_or_response, wake_alarm
             hub.reported_state = state
             record_observation(db, hub, previous)
             ack_received = None
+            applied = None
             if ack:
                 command = db.get(Esp32Command, ack["id"])
                 if command and command.serial == serial:
@@ -367,6 +368,8 @@ def register_esp32_routes(app, auth_required, owned_shop_or_response, wake_alarm
                                                              or (command.name == "disarm" and ack.get("arm_state") != "disarmed")):
                             return jsonify({"ok": False, "error": "Acknowledgement contradicts reported arm state"}), 400
                         command.status = ack["status"]
+                        if command.status == "applied":
+                            applied = command
                         command.reason = str(ack.get("reason") or "")[:512] or None
                         command.completed_at = datetime.now(timezone.utc)
                     ack_received = command.id
@@ -374,7 +377,8 @@ def register_esp32_routes(app, auth_required, owned_shop_or_response, wake_alarm
             new_alerts = []
             if hub.shop_id:
                 shop = db.get(Shop, hub.shop_id)
-                from shop_features import collect_hours, scheduled_dispatch
+                from shop_features import collect_hours, retain_scheduled_arm, scheduled_dispatch
+                retain_scheduled_arm(db, hub, previous, previous_seen, applied)
                 collect_hours(db, hub, shop, previous, previous_seen)
                 shop.armed = state["arm_state"] == "armed"
                 device = db.query(Device).filter(Device.shop_id == shop.id).first()

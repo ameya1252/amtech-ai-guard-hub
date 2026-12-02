@@ -391,7 +391,28 @@ def run_migrations():
     shop_columns = {column["name"] for column in inspector.get_columns("shops")}
     alert_columns = {column["name"] for column in inspector.get_columns("alerts")}
     camera_inventory_columns = {column["name"] for column in inspector.get_columns("camera_inventory")}
+    schedule_columns = {
+        'esp32_shop_features': {
+            'disarm_time': 'VARCHAR(5)', 'next_disarm_at': 'TIMESTAMP WITH TIME ZONE', 'paired_arm_id': 'VARCHAR(128)',
+        },
+        'esp32_scheduled_arm_attempts': {
+            'action': "VARCHAR(8) NOT NULL DEFAULT 'arm'", 'paired_arm_id': 'VARCHAR(128)',
+        },
+    }
     with engine.begin() as connection:
+        for table, additions in schedule_columns.items():
+            if not inspector.has_table(table):
+                continue
+            existing = {column["name"] for column in inspector.get_columns(table)}
+            for column, sql_type in additions.items():
+                if column not in existing:
+                    if engine.dialect.name == 'postgresql':
+                        connection.execute(text(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {sql_type}"))
+                    else:
+                        connection.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {sql_type}"))
+        if inspector.has_table('esp32_shop_features'):
+            connection.execute(text("CREATE INDEX IF NOT EXISTS ix_esp32_shop_features_next_disarm_at "
+                                    "ON esp32_shop_features (next_disarm_at)"))
         connection.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS uq_devices_shop_id ON devices (shop_id)"))
         connection.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS uq_cameras_camera_serial ON cameras (camera_serial)"))
 
