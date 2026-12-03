@@ -114,13 +114,49 @@ class ShopFeatureTests(unittest.TestCase):
         self.assertEqual(response.json['settings']['disarm_time'], '07:00')
 
     def test_offline_attempt_skips_does_not_catch_up_and_alerts_once(self):
-        attempt = self.due_attempt(last_seen=datetime.now(timezone.utc)-timedelta(minutes=3))
+        now = datetime.now(timezone.utc)
+        attempt = self.due_attempt(due=now-timedelta(seconds=31), last_seen=now-timedelta(minutes=3))
         self.assertEqual(attempt.outcome, 'skipped')
         self.assertIn('offline', attempt.reason)
         self.assertIsNone(self.sync().json['command'])
         with SessionLocal() as db:
             self.assertEqual(db.query(Esp32Command).count(), 0)
             self.assertEqual(db.query(Alert).filter_by(event_type='scheduled-arm-missed').count(), 1)
+
+    def test_heartbeat_written_after_scheduler_scan_is_fresh(self):
+        self.assertEqual(self.settings(schedule_enabled=True, weekdays=list(range(7))).status_code, 200)
+        scan = datetime.now(timezone.utc)
+        locked = scan + timedelta(seconds=1)
+        with SessionLocal() as db:
+            db.get(ShopFeatures, self.shop_id).next_arm_at = scan - timedelta(seconds=1)
+            db.get(Esp32Hub, 'ESP32-TEST').last_seen_at = scan + timedelta(milliseconds=200)
+            db.commit()
+        with patch('shop_features.now_utc', side_effect=[scan, locked, locked]):
+            run_schedule_tick()
+        with SessionLocal() as db:
+            self.assertEqual(db.query(ScheduledArmAttempt).one().outcome, 'pending')
+            self.assertEqual(db.query(Esp32Command).one().name, 'arm')
+            self.assertEqual(db.query(Alert).count(), 0)
+
+    def test_reconnect_inside_window_queues_one_normal_arm(self):
+        self.assertEqual(self.settings(schedule_enabled=True, weekdays=list(range(7))).status_code, 200)
+        due = datetime.now(timezone.utc)
+        with SessionLocal() as db:
+            db.get(ShopFeatures, self.shop_id).next_arm_at = due
+            db.get(Esp32Hub, 'ESP32-TEST').last_seen_at = due - timedelta(minutes=1)
+            db.commit()
+        run_schedule_tick(due)
+        connected = due + timedelta(seconds=10)
+        with SessionLocal() as db:
+            self.assertEqual(db.query(ScheduledArmAttempt).count(), 0)
+            self.assertEqual(db.query(Alert).count(), 0)
+            db.get(Esp32Hub, 'ESP32-TEST').last_seen_at = connected
+            db.commit()
+        run_schedule_tick(connected)
+        run_schedule_tick(connected)
+        with SessionLocal() as db:
+            self.assertEqual(db.query(ScheduledArmAttempt).one().outcome, 'pending')
+            self.assertEqual(db.query(Esp32Command).one().name, 'arm')
 
     def test_late_worker_skips_a_missed_window(self):
         attempt = self.due_attempt(due=datetime.now(timezone.utc)-timedelta(minutes=3))

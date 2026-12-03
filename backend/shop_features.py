@@ -182,16 +182,18 @@ def mark_schedule_failure(db, shop, attempt):
 
 
 def run_schedule_tick(now=None):
-    now = now or now_utc()
+    clock = now_utc if now is None else lambda: now
+    scan_at = clock()
     notified = False
     for action, column in (('disarm', ShopFeatures.next_disarm_at), ('arm', ShopFeatures.next_arm_at)):
         with SessionLocal() as db:
             due = db.query(ShopFeatures.shop_id).filter(
-                ShopFeatures.schedule_enabled.is_(True), column <= now,
+                ShopFeatures.schedule_enabled.is_(True), column <= scan_at,
             ).order_by(column).limit(100).all()
         for (shop_id,) in due:
-            notified |= run_schedule_attempt(shop_id, now, action, column.key)
+            notified |= run_schedule_attempt(shop_id, action, column.key, clock)
 
+    now = clock()
     with SessionLocal() as db:
         pending = db.query(ScheduledArmAttempt.id).filter_by(outcome='pending').order_by(
             ScheduledArmAttempt.due_at,
@@ -222,11 +224,13 @@ def run_schedule_tick(now=None):
         wake_alarm_pushes()
 
 
-def run_schedule_attempt(shop_id, now, action, due_field):
+def run_schedule_attempt(shop_id, action, due_field, clock):
     with SessionLocal() as db:
         hub = hub_for_shop(db, shop_id, lock=True)
         config = db.query(ShopFeatures).filter_by(shop_id=shop_id).with_for_update().first()
         shop = db.get(Shop, shop_id)
+        # A heartbeat can commit while this worker is waiting for the hub lock.
+        now = clock()
         due_at = getattr(config, due_field) if config and config.schedule_enabled else None
         if not shop or not due_at or utc(due_at) > now:
             return False
@@ -237,6 +241,12 @@ def run_schedule_attempt(shop_id, now, action, due_field):
             return False
 
         due_at = utc(due_at)
+        window_closed = now >= due_at + DELIVERY_WINDOW
+        hub_online = bool(hub and hub.last_seen_at and
+                          0 <= (now - utc(hub.last_seen_at)).total_seconds() < heartbeat_timeout(hub))
+        if not hub_online and not window_closed:
+            # Keep the occurrence due for the next tick, without queuing a late command or sending a premature notice.
+            return False
         attempt = ScheduledArmAttempt(id=uuid4().hex, shop_id=shop_id, owner_id=shop.user_id,
                                       due_at=due_at, outcome='skipped', action=action)
         if action == 'disarm':
@@ -246,10 +256,9 @@ def run_schedule_attempt(shop_id, now, action, due_field):
             config.next_arm_at = next_occurrence(config, now)
         db.add(attempt)
         state = (hub.reported_state or {}) if hub else {}
-        if now >= due_at + DELIVERY_WINDOW:
-            attempt.reason = 'The scheduled window passed while the service was unavailable.'
-        elif not hub or not hub.last_seen_at or not 0 <= (now - utc(hub.last_seen_at)).total_seconds() < heartbeat_timeout(hub):
-            attempt.reason = 'The hub was offline at the scheduled time.'
+        if window_closed:
+            attempt.reason = ('The scheduled window passed before the command could be sent.' if hub_online
+                              else 'The scheduled window passed and the hub was offline when checked.')
         elif action == 'arm' and state.get('arm_state') == 'armed':
             attempt.outcome, attempt.reason = 'already_armed', 'The hub was already armed.'
         elif action == 'disarm' and state.get('arm_state') == 'disarmed':
@@ -306,7 +315,7 @@ def start_scheduler():
             try:
                 now = now_utc()
                 expire_scheduled_commands(now)
-                run_schedule_tick(now)
+                run_schedule_tick()
                 if cycle % 720 == 0:
                     with SessionLocal() as db:
                         db.query(ShopHoursSpan).filter(ShopHoursSpan.end < now - HISTORY_RETENTION).delete()
