@@ -388,3 +388,59 @@ class WeaponAdvisoryTests(unittest.TestCase):
             self.assertEqual(db.query(HubAlarmPhoto).count(), 2)
             self.assertEqual(db.query(AlertEvidence).count(), 2)
             self.assertEqual(db.query(Esp32Command).count(), 0)
+
+    def enable_two_cameras(self):
+        from database import EvidenceRecorder
+        with SessionLocal() as db:
+            db.get(EvidenceRecorder, 'ESP32-TEST').camera_ids = [1, 2]
+            hub = db.get(Esp32Hub, 'ESP32-TEST')
+            hub.reported_state = {**hub.reported_state, 'camera_config_revision': 'c' * 32,
+                                  'cameras': [{'camera_id': 1, 'enabled': True},
+                                              {'camera_id': 2, 'enabled': True}]}
+            db.commit()
+        return {'X-NETTRA-CAMERA-ID': '2', 'X-NETTRA-CAMERA-REVISION': 'c' * 32}
+
+    def test_camera_enrollment_shadow_and_incidents_are_isolated(self):
+        protocol = {'X-NETTRA-INCIDENT-POLICY': 'continuous-v1'}
+        second = self.enable_two_cameras()
+        incident_path = '/evidence/recorder/weapon-incident'
+        first_id = self.headers['X-NETTRA-DETECTION-ID']
+        second_id = str(uuid4())
+        with patch('weapon_api.storage'):
+            self.assertEqual(self.upload(**protocol).json['incident_id'], first_id)
+            self.assertEqual(self.upload(**second, **protocol).status_code, 403)
+            with patch.dict(os.environ, {'NETTRA_WEAPON_USE_ENROLLED_CAMERAS': '1', 'NETTRA_WEAPON_SHADOW_CAMERAS': '2'}):
+                self.assertEqual(self.upload(**second, **protocol).status_code, 403)
+                self.assertEqual(self.client.get(incident_path, headers=self.headers).json['incident_id'], first_id)
+            with patch.dict(os.environ, {'NETTRA_WEAPON_USE_ENROLLED_CAMERAS': '1'}):
+                self.assertEqual(self.upload(**{**second, 'X-NETTRA-CAMERA-REVISION': 'factory'}, **protocol).status_code, 403)
+                self.assertEqual(self.upload(**second, **protocol, **{'X-NETTRA-DETECTION-ID': second_id}).json['incident_id'], second_id)
+                wrong = self.client.delete(incident_path, headers={**self.headers, **second})
+                self.assertEqual(wrong.json['incident_id'], second_id)
+                clear = self.client.delete(incident_path, headers={**self.headers, **second, 'X-NETTRA-DETECTION-ID': second_id})
+                self.assertIsNone(clear.json['incident_id'])
+                self.assertEqual(self.client.get(incident_path, headers=self.headers).json['incident_id'], first_id)
+        with SessionLocal() as db:
+            alerts = {a.id: a.event_type for a in db.query(Alert)}
+            self.assertEqual(set(alerts.values()), {'possible-handgun-1', 'possible-handgun-2'})
+            for kind in (HubAlarmPhoto, AlertEvidence):
+                self.assertEqual({(alerts[r.alert_id], r.camera_id) for r in db.query(kind)},
+                                 {('possible-handgun-1', 1), ('possible-handgun-2', 2)})
+
+    def test_rechecks_camera_revision_after_snapshot_upload(self):
+        second = self.enable_two_cameras()
+
+        def replace_camera(*_args):
+            with SessionLocal() as db:
+                hub = db.get(Esp32Hub, 'ESP32-TEST')
+                hub.reported_state = {**hub.reported_state, 'camera_config_revision': 'd' * 32}
+                db.commit()
+            return {}
+
+        with (patch.dict(os.environ, {'NETTRA_WEAPON_USE_ENROLLED_CAMERAS': '1'}),
+              patch('weapon_api.store_snapshot', side_effect=replace_camera)):
+            result = self.upload(**second, **{'X-NETTRA-INCIDENT-POLICY': 'continuous-v1'})
+        self.assertEqual(result.status_code, 403)
+        with SessionLocal() as db:
+            self.assertEqual(db.query(Alert).count(), 0)
+            self.assertEqual(db.query(AlarmPushDelivery).count(), 0)
