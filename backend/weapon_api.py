@@ -211,7 +211,7 @@ def register_weapon_routes(app):
                                  reason=None if objects else 'storage_unavailable',
                                  source_sha256=hashlib.sha256(raw).hexdigest(),
                                  manifest={'objects': objects, 'source': DETECTION_SNAPSHOT_SOURCE}))
-            enqueue_camera_recording(db, hub, alert, scope.camera_id)
+            enqueue_camera_recording(db, hub, alert, scope.camera_id, event_at if detected is not None else None)
             enqueue_alarm_pushes(db, alert, shop)
             if continuous:
                 incident_model, _ = scope.incident_key()

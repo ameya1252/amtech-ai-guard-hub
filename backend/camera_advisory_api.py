@@ -18,6 +18,16 @@ RETRY = timedelta(seconds=30)
 MAX_ATTEMPTS = 3
 
 
+def evidence_trigger(payload, now):
+    started, qualified = payload.get('trigger_at_ms'), payload.get('qualified_at_ms')
+    if type(started) is not int or type(qualified) is not int:
+        return None
+    received = int(now.timestamp() * 1000)
+    if not received - 120_000 <= started <= qualified <= received + 2_000:
+        return None
+    return datetime.fromtimestamp(started / 1000, timezone.utc)
+
+
 def register_camera_advisory_routes(app, send_push):
     @app.post("/esp32/device/camera-advisory")
     def camera_advisory():
@@ -111,7 +121,12 @@ def register_camera_advisory_routes(app, send_push):
                 db.flush()
                 receipt.alert_id = alert.id
                 from evidence_api import enqueue_evidence
-                enqueue_evidence(db, hub, alert)
+                trigger = evidence_trigger(payload, now)
+                enqueue_evidence(db, hub, alert, trigger)
+                if trigger is not None:
+                    app.logger.info('Camera advisory timing camera=%s event=%s qualification_ms=%s receipt_delay_ms=%s',
+                                    camera_id, event_id, payload['qualified_at_ms'] - payload['trigger_at_ms'],
+                                    int(now.timestamp() * 1000) - payload['qualified_at_ms'])
             tokens = db.query(PushToken).filter(PushToken.user_id == shop.user_id).all()
             if not tokens:
                 receipt.status = "failed"

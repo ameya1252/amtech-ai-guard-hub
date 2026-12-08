@@ -390,6 +390,7 @@ def register_esp32_routes(app, auth_required, owned_shop_or_response, wake_alarm
                 known = {row.id for row in db.query(Esp32EventReceipt.id).filter(
                     Esp32EventReceipt.id.in_(receipt_ids)).all()} if receipt_ids else set()
                 new_receipts = []
+                trigger_times = {}
                 factory_ids = factory_event_ids(db, serial, events)
                 for event in events:
                     if event['id'] in factory_ids:
@@ -397,8 +398,10 @@ def register_esp32_routes(app, auth_required, owned_shop_or_response, wake_alarm
                         continue
                     receipt_id = f"{serial}:{event['id']}"
                     if receipt_id not in known:
-                        timestamp = datetime.fromisoformat(event["timestamp"].replace("Z", "+00:00")) if event.get("timestamp") else hub.last_seen_at
+                        trigger_at = datetime.fromisoformat(event["timestamp"].replace("Z", "+00:00")) if event.get("timestamp") else None
+                        timestamp = trigger_at or hub.last_seen_at
                         alert = Alert(id=str(uuid4()), shop_id=shop.id, event_type=event["event_type"], timestamp=timestamp)
+                        trigger_times[alert.id] = trigger_at
                         new_alerts.append(alert)
                         new_receipts.append(Esp32EventReceipt(id=receipt_id, alert_id=alert.id))
                         known.add(receipt_id)
@@ -412,7 +415,7 @@ def register_esp32_routes(app, auth_required, owned_shop_or_response, wake_alarm
                     for alert in new_alerts:
                         enqueue_alarm_pushes(db, alert, shop, tokens=tokens)
                         from evidence_api import enqueue_evidence
-                        enqueue_evidence(db, hub, alert)
+                        enqueue_evidence(db, hub, alert, trigger_times[alert.id])
                 expire_commands(db, serial)
                 pending = db.query(Esp32Command).filter(Esp32Command.serial == serial, Esp32Command.status.in_(ACTIVE)).first()
                 if pending and scheduled_dispatch(db, hub, pending):

@@ -78,6 +78,10 @@ class ShopFeatureTests(unittest.TestCase):
         self.make_disarm_due()
         command = self.sync(armed).json['command']
         self.assertEqual(command['name'], 'disarm')
+        self.assertIsNone(self.sync().json['command'])  # Effect visible before durable ACK.
+        run_schedule_tick()
+        with SessionLocal() as db:
+            self.assertEqual(db.get(Esp32Command, command['id']).status, 'dispatched')
         self.assertEqual(self.sync(ack={'id': command['id'], 'status': 'applied'}).status_code, 200)
         run_schedule_tick()
         run_schedule_tick()
@@ -86,6 +90,44 @@ class ShopFeatureTests(unittest.TestCase):
             self.assertEqual(attempt.outcome, 'applied')
             self.assertEqual(db.query(Esp32Command).count(), 2)
             self.assertEqual(db.query(Alert).count(), 0)
+
+    def test_already_disarmed_before_delivery(self):
+        self.confirm_scheduled_arm()
+        self.make_disarm_due()
+        self.assertIsNone(self.sync().json['command'])
+        run_schedule_tick()
+        with SessionLocal() as db:
+            attempt = db.query(ScheduledArmAttempt).filter_by(action='disarm').one()
+            self.assertEqual(attempt.outcome, 'already_disarmed')
+            self.assertEqual(db.query(Alert).count(), 0)
+
+    def test_expired_disarm_distinguishes_disarmed_state_from_confirmation(self):
+        armed = self.confirm_scheduled_arm()
+        self.make_disarm_due()
+        command = self.sync(armed).json['command']
+        self.assertIsNone(self.sync().json['command'])
+        now = datetime.now(timezone.utc)
+        with SessionLocal() as db:
+            db.get(Esp32Command, command['id']).expires_at = now - timedelta(seconds=1)
+            db.commit()
+        expire_scheduled_commands(now)
+        run_schedule_tick(now)
+        with SessionLocal() as db:
+            self.assertEqual(db.get(Esp32Command, command['id']).status, 'expired')
+            attempt = db.query(ScheduledArmAttempt).filter_by(action='disarm').one()
+            self.assertEqual(attempt.outcome, 'unconfirmed')
+            self.assertEqual(db.query(Alert).count(), 0)
+
+    def test_dispatched_disarm_does_not_end_a_new_manual_session(self):
+        armed = self.confirm_scheduled_arm()
+        self.make_disarm_due()
+        command = self.sync(armed).json['command']
+        self.assertIsNone(self.sync().json['command'])
+        self.assertIsNone(self.sync(armed).json['command'])
+        run_schedule_tick()
+        with SessionLocal() as db:
+            self.assertEqual(db.get(Esp32Command, command['id']).status, 'rejected')
+            self.assertEqual(db.query(Alert).filter_by(event_type='scheduled-disarm-missed').count(), 1)
 
     def test_disarm_skips_a_manual_rearm(self):
         armed = self.confirm_scheduled_arm()

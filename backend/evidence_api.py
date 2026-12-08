@@ -56,13 +56,14 @@ def storage():
                                       response_checksum_validation='when_required'))
 
 
-def enqueue_camera_recording(db, hub, alert, camera_id):
-    timestamp = utc(alert.timestamp)
+def enqueue_camera_recording(db, hub, alert, camera_id, trigger_at=None):
+    timestamp = utc(trigger_at if trigger_at is not None else alert.timestamp)
     db.add(AlertEvidence(id=uuid4().hex, alert_id=alert.id, serial=hub.serial, camera_id=camera_id,
-                         event_at=timestamp, expires_at=timestamp + RETENTION, status='pending'))
+                         event_at=timestamp, expires_at=timestamp + RETENTION, status='pending',
+                         trigger_time_known=trigger_at is not None))
 
 
-def enqueue_evidence(db, hub, alert):
+def enqueue_evidence(db, hub, alert, trigger_at=None):
     from alarm_photo_api import enqueue_alarm_photos
     enqueue_alarm_photos(db, hub, alert)
     recorder = db.get(EvidenceRecorder, hub.serial)
@@ -76,7 +77,7 @@ def enqueue_evidence(db, hub, alert):
     for camera_id in recorder.camera_ids:
         if camera_id not in enabled or (camera and camera != camera_id):
             continue
-        enqueue_camera_recording(db, hub, alert, camera_id)
+        enqueue_camera_recording(db, hub, alert, camera_id, trigger_at)
 
 
 def describe(row, urls=False):
@@ -84,7 +85,7 @@ def describe(row, urls=False):
     overdue = row.status in ('pending', 'capturing') and utc(row.event_at) < now() - timedelta(hours=24)
     status = 'expired' if expired else 'unavailable' if overdue else row.status
     result = dict(id=row.id, camera_id=row.camera_id, status=status, expires_at=utc(row.expires_at).isoformat(),
-                  reason='retry_exhausted' if overdue else row.reason,
+                  reason='retry_exhausted' if overdue else row.reason, trigger_time_known=row.trigger_time_known is True,
                   pre_seconds=(row.manifest or {}).get('pre_seconds'), post_seconds=(row.manifest or {}).get('post_seconds'))
     result['has_thumbnail'] = status in ('ready', 'partial') and 'thumbnail' in (row.manifest or {}).get('objects', {})
     offset = (row.manifest or {}).get('photo_offset_seconds')
@@ -180,6 +181,7 @@ def describe_alerts(db, alert_ids, urls=False):
                 if previous.get('video'):
                     photo['video'] = previous['video']
                     photo['pre_seconds'], photo['post_seconds'] = previous['pre_seconds'], previous['post_seconds']
+                    photo['trigger_time_known'] = previous['trigger_time_known']
                     photo['status'] = previous['status']
             cards[row.camera_id] = photo
         elif not previous or previous['status'] not in ('ready', 'partial'):

@@ -6,7 +6,7 @@ from unittest.mock import MagicMock, patch
 import unittest
 
 import test_esp32 as fixture
-from database import Alert, AlertEvidence, EvidenceRecorder, Esp32Hub, SessionLocal, Shop
+from database import Alert, AlertEvidence, Esp32CameraAdvisoryReceipt, EvidenceRecorder, Esp32Hub, SessionLocal, Shop
 from evidence_api import enqueue_evidence, describe
 
 ENV = {'NETTRA_MEDIA_BUCKET':'private-fixture', 'NETTRA_MEDIA_ACCESS_KEY_ID':'fixture-key',
@@ -79,6 +79,31 @@ class EvidenceTests(unittest.TestCase):
         first = self.poll()
         self.assertEqual(len(first),1)
         self.assertEqual(self.poll()[0]['lease_id'], first[0]['lease_id'])
+
+    def test_advisory_clip_uses_trigger_time_and_legacy_payload_falls_back(self):
+        trigger_ms = int((datetime.now(timezone.utc) - timedelta(seconds=20)).timestamp() * 1000)
+        for qualified_ms in (trigger_ms + 10_000, trigger_ms - 1, None):
+            with self.subTest(qualified_ms=qualified_ms):
+                payload = {'event_id': f'timing-{qualified_ms}', 'camera_id': 1}
+                if qualified_ms is not None:
+                    payload.update(trigger_at_ms=trigger_ms, qualified_at_ms=qualified_ms)
+                response = self.client.post('/esp32/device/camera-advisory', headers=self.device, json=payload)
+                self.assertEqual(response.status_code, 200, response.json)
+                with SessionLocal() as db:
+                    row = db.query(AlertEvidence).one()
+                    clock_is_known = qualified_ms is not None and qualified_ms > trigger_ms
+                    self.assertEqual(describe(row)['trigger_time_known'], clock_is_known)
+                    alert = db.get(Alert, row.alert_id)
+                    if clock_is_known:
+                        self.assertEqual(row.event_at.replace(tzinfo=timezone.utc),
+                                         datetime.fromtimestamp(trigger_ms / 1000, timezone.utc))
+                        self.assertGreater(alert.timestamp, row.event_at)
+                    else:
+                        self.assertEqual(row.event_at, alert.timestamp)
+                    db.delete(row)
+                    receipt = db.get(Esp32CameraAdvisoryReceipt, f'ESP32-TEST:{payload["event_id"]}')
+                    receipt.attempted_at -= timedelta(hours=1)
+                    db.commit()
 
     def test_owner_auth_and_no_cross_site_reads(self):
         alert=self.event();url=f'/alerts/{self.shop_id}/{alert}/evidence'

@@ -298,6 +298,7 @@ class AlertEvidence(Base):
     camera_id = Column(Integer, nullable=False)
     status = Column(String(24), nullable=False, default="pending")
     event_at = Column(DateTime(timezone=True), nullable=False)
+    trigger_time_known = Column(Boolean, nullable=True)
     expires_at = Column(DateTime(timezone=True), nullable=False)
     lease_id = Column(String(128), nullable=True)
     lease_until = Column(DateTime(timezone=True), nullable=True)
@@ -413,7 +414,7 @@ def run_migrations():
     shop_columns = {column["name"] for column in inspector.get_columns("shops")}
     alert_columns = {column["name"] for column in inspector.get_columns("alerts")}
     camera_inventory_columns = {column["name"] for column in inspector.get_columns("camera_inventory")}
-    schedule_columns = {
+    table_additions = {
         'esp32_shop_features': {
             'disarm_time': 'VARCHAR(5)', 'next_disarm_at': 'TIMESTAMP WITH TIME ZONE', 'paired_arm_id': 'VARCHAR(128)',
             'hours_policy': 'JSON', 'hours_policy_since': 'TIMESTAMP WITH TIME ZONE',
@@ -421,9 +422,10 @@ def run_migrations():
         'esp32_scheduled_arm_attempts': {
             'action': "VARCHAR(8) NOT NULL DEFAULT 'arm'", 'paired_arm_id': 'VARCHAR(128)',
         },
+        'alert_evidence': {'trigger_time_known': 'BOOLEAN'},
     }
     with engine.begin() as connection:
-        for table, additions in schedule_columns.items():
+        for table, additions in table_additions.items():
             if not inspector.has_table(table):
                 continue
             existing = {column["name"] for column in inspector.get_columns(table)}

@@ -21,6 +21,7 @@ HISTORY_CHUNK = timedelta(minutes=5)
 HISTORY_RETENTION = timedelta(days=400)
 CHECKPOINT = '_hours_checkpoint'
 SCHEDULED_ARM = '_schedule_arm_command'
+ALREADY_DISARMED = 'The hub was already disarmed.'
 
 
 def now_utc():
@@ -211,12 +212,23 @@ def run_schedule_tick(now=None):
                 continue
             attempt.outcome = command.status if command else 'expired'
             attempt.reason = command.reason if command else 'No confirmation from hub.'
+            if attempt.action == 'disarm' and attempt.outcome == 'cancelled' and attempt.reason == ALREADY_DISARMED:
+                attempt.outcome = 'already_disarmed'
+            if attempt.action == 'disarm' and command and command.status == 'expired':
+                hub = db.get(Esp32Hub, command.serial)
+                seen = utc(hub.last_seen_at) if hub and hub.shop_id == attempt.shop_id else None
+                if (seen and seen >= utc(command.created_at)
+                        and 0 <= (now - seen).total_seconds() < heartbeat_timeout(hub)
+                        and (hub.reported_state or {}).get('arm_state') == 'disarmed'):
+                    attempt.outcome = 'unconfirmed'
+                    attempt.reason = 'Hub reports Disarmed; scheduled command was not confirmed.'
+                    command.reason = attempt.reason
             if attempt.action == 'arm' and attempt.outcome != 'applied':
                 db.query(ShopFeatures).filter_by(shop_id=attempt.shop_id, paired_arm_id=attempt.command_id).update(
                     {ShopFeatures.next_disarm_at: None, ShopFeatures.paired_arm_id: None},
                 )
             shop = db.get(Shop, attempt.shop_id)
-            if attempt.outcome not in ('applied', 'cancelled') and shop and shop.user_id == attempt.owner_id:
+            if attempt.outcome not in ('applied', 'cancelled', 'already_disarmed', 'unconfirmed') and shop and shop.user_id == attempt.owner_id:
                 mark_schedule_failure(db, shop, attempt)
                 notified = True
             db.commit()
@@ -262,7 +274,7 @@ def run_schedule_attempt(shop_id, action, due_field, clock):
         elif action == 'arm' and state.get('arm_state') == 'armed':
             attempt.outcome, attempt.reason = 'already_armed', 'The hub was already armed.'
         elif action == 'disarm' and state.get('arm_state') == 'disarmed':
-            attempt.outcome, attempt.reason = 'already_disarmed', 'The hub was already disarmed.'
+            attempt.outcome, attempt.reason = 'already_disarmed', ALREADY_DISARMED
         elif state.get('siren_active') or state.get('arm_state') != ('armed' if action == 'disarm' else 'disarmed'):
             attempt.reason = 'The hub was busy or an alarm was active.'
         elif action == 'disarm' and (not attempt.paired_arm_id or state.get(SCHEDULED_ARM) != attempt.paired_arm_id):
@@ -348,6 +360,12 @@ def scheduled_dispatch(db, hub, command):
         command.status, command.reason, command.completed_at = 'cancelled', 'Site ownership changed.', now_utc()
         return False
     state = hub.reported_state or {}
+    if attempt.action == 'disarm' and state.get('arm_state') == 'disarmed':
+        # The hub can report the new state before it has durably recorded the ACK.
+        # Wait for that exact ACK without sending another DISARM.
+        if command.status == 'queued':
+            command.status, command.reason, command.completed_at = 'cancelled', ALREADY_DISARMED, now_utc()
+        return False
     if attempt.action == 'disarm' and (
             state.get('arm_state') != 'armed' or state.get('siren_active')
             or not attempt.paired_arm_id or state.get(SCHEDULED_ARM) != attempt.paired_arm_id):
