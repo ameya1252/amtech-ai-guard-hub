@@ -221,7 +221,7 @@ def run_schedule_tick(now=None):
                         and 0 <= (now - seen).total_seconds() < heartbeat_timeout(hub)
                         and (hub.reported_state or {}).get('arm_state') == 'disarmed'):
                     attempt.outcome = 'unconfirmed'
-                    attempt.reason = 'Hub reports Disarmed; scheduled command was not confirmed.'
+                    attempt.reason = 'The hub reports Disarmed. Scheduled command confirmation is missing.'
                     command.reason = attempt.reason
             if attempt.action == 'arm' and attempt.outcome != 'applied':
                 db.query(ShopFeatures).filter_by(shop_id=attempt.shop_id, paired_arm_id=attempt.command_id).update(
