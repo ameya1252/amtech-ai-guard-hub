@@ -418,9 +418,11 @@ def run_migrations():
         'esp32_shop_features': {
             'disarm_time': 'VARCHAR(5)', 'next_disarm_at': 'TIMESTAMP WITH TIME ZONE', 'paired_arm_id': 'VARCHAR(128)',
             'hours_policy': 'JSON', 'hours_policy_since': 'TIMESTAMP WITH TIME ZONE',
+            'disarm_after_rearm': 'BOOLEAN NOT NULL DEFAULT FALSE',
         },
         'esp32_scheduled_arm_attempts': {
             'action': "VARCHAR(8) NOT NULL DEFAULT 'arm'", 'paired_arm_id': 'VARCHAR(128)',
+            'expected_arm_session': 'BIGINT', 'expected_boot_id': 'VARCHAR(128)',
         },
         'alert_evidence': {'trigger_time_known': 'BOOLEAN'},
     }

@@ -21,6 +21,7 @@ HISTORY_CHUNK = timedelta(minutes=5)
 HISTORY_RETENTION = timedelta(days=400)
 CHECKPOINT = '_hours_checkpoint'
 SCHEDULED_ARM = '_schedule_arm_command'
+NORMAL_ARM_STARTED = '_normal_arm_started_at'
 ALREADY_DISARMED = 'The hub was already disarmed.'
 
 
@@ -78,6 +79,9 @@ def validate_settings(payload):
         if override is not None:
             parse_time(override)
     disarm_time = payload.get('disarm_time')
+    after_rearm = payload.get('disarm_after_rearm', False)
+    if type(after_rearm) is not bool:
+        raise ValueError('Invalid scheduled disarm policy.')
     if disarm_time is not None:
         disarm_time = parse_time(disarm_time).strftime('%H:%M')
         if disarm_time == arm_time or disarm_time in exceptions.values():
@@ -86,7 +90,7 @@ def validate_settings(payload):
     if hours_policy and hours_policy['notify'] and not hours:
         raise ValueError('Enable shutter tracking before enabling shop-hours notices.')
     return dict(timezone_name=zone, arm_time=arm_time, disarm_time=disarm_time, weekdays=sorted(days), exceptions=exceptions,
-                hours_policy=hours_policy,
+                hours_policy=hours_policy, disarm_after_rearm=bool(disarm_time and after_rearm),
                 schedule_enabled=schedule, hours_enabled=hours, shutters=sorted(shutters))
 
 
@@ -158,16 +162,53 @@ def retain_scheduled_arm(db, hub, previous, previous_seen, applied):
     state = hub.reported_state
     if state.get('arm_state') != 'armed' or state.get('force_armed'):
         return
+    same_boot = bool(previous and state.get('boot_id') and previous.get('boot_id') == state['boot_id'])
+    if state.get('arm_session', 0) > 0 and same_boot and previous_seen:
+        if previous.get('arm_session') == state['arm_session'] and previous.get(NORMAL_ARM_STARTED):
+            state[NORMAL_ARM_STARTED] = previous[NORMAL_ARM_STARTED]
+        elif (type(previous.get('arm_session')) is int and previous['arm_session'] < state['arm_session']
+              and utc(hub.last_seen_at) - utc(previous_seen) < timedelta(seconds=heartbeat_timeout(hub))):
+            state[NORMAL_ARM_STARTED] = iso(hub.last_seen_at)
     if applied and applied.name in ('arm', 'arm_force', 'disarm'):
         if applied.name == 'arm':
             attempt = db.query(ScheduledArmAttempt).filter_by(command_id=applied.id, action='arm').first()
             if attempt and attempt.shop_id == hub.shop_id:
                 state[SCHEDULED_ARM] = applied.id
+                if state.get('arm_session', 0) > 0 and state.get('boot_id'):
+                    attempt.expected_arm_session = state['arm_session']
+                    attempt.expected_boot_id = state['boot_id']
         return
     if (previous and previous_seen and previous.get(SCHEDULED_ARM)
             and previous.get('boot_id') == state.get('boot_id')
+            and previous.get('arm_session') == state.get('arm_session')
             and utc(hub.last_seen_at) - utc(previous_seen) < timedelta(seconds=heartbeat_timeout(hub))):
         state[SCHEDULED_ARM] = previous[SCHEDULED_ARM]
+
+
+def confirm_disarm_session(db, hub, config, attempt):
+    state = hub.reported_state or {}
+    if state.get('force_armed') or not attempt.paired_arm_id:
+        return False
+    if state.get(SCHEDULED_ARM) == attempt.paired_arm_id:
+        if state.get('arm_session', 0) > 0 and state.get('boot_id'):
+            attempt.expected_arm_session, attempt.expected_boot_id = state['arm_session'], state['boot_id']
+        return True
+    if not config.disarm_after_rearm or not state.get(NORMAL_ARM_STARTED):
+        return False
+    original = db.query(ScheduledArmAttempt).filter_by(
+        command_id=attempt.paired_arm_id, shop_id=attempt.shop_id, owner_id=attempt.owner_id, action='arm',
+    ).first()
+    command = db.get(Esp32Command, attempt.paired_arm_id)
+    if (not original or not command or command.status != 'applied' or command.serial != hub.serial
+            or not command.completed_at or not original.expected_arm_session
+            or not original.expected_boot_id or state.get('boot_id') != original.expected_boot_id
+            or state.get('arm_session', 0) <= original.expected_arm_session):
+        return False
+    started = datetime.fromisoformat(state[NORMAL_ARM_STARTED])
+    if not utc(command.completed_at) <= started < utc(attempt.due_at):
+        return False
+    attempt.expected_arm_session, attempt.expected_boot_id = state['arm_session'], state['boot_id']
+    return True
 
 
 def active_config(db, shop):
@@ -277,7 +318,7 @@ def run_schedule_attempt(shop_id, action, due_field, clock):
             attempt.outcome, attempt.reason = 'already_disarmed', ALREADY_DISARMED
         elif state.get('siren_active') or state.get('arm_state') != ('armed' if action == 'disarm' else 'disarmed'):
             attempt.reason = 'The hub was busy or an alarm was active.'
-        elif action == 'disarm' and (not attempt.paired_arm_id or state.get(SCHEDULED_ARM) != attempt.paired_arm_id):
+        elif action == 'disarm' and not confirm_disarm_session(db, hub, config, attempt):
             attempt.reason = 'The hub could not confirm this was the scheduled arming session.'
         else:
             expire_commands(db, hub.serial, now)
@@ -354,33 +395,41 @@ def start_scheduler():
 def scheduled_dispatch(db, hub, command):
     attempt = db.query(ScheduledArmAttempt).filter_by(command_id=command.id).first()
     if not attempt:
-        return True
+        return {}
     shop = db.get(Shop, hub.shop_id)
     if not shop or shop.id != attempt.shop_id or shop.user_id != attempt.owner_id:
         command.status, command.reason, command.completed_at = 'cancelled', 'Site ownership changed.', now_utc()
-        return False
+        return None
     state = hub.reported_state or {}
     if attempt.action == 'disarm' and state.get('arm_state') == 'disarmed':
         # The hub can report the new state before it has durably recorded the ACK.
         # Wait for that exact ACK without sending another DISARM.
         if command.status == 'queued':
             command.status, command.reason, command.completed_at = 'cancelled', ALREADY_DISARMED, now_utc()
-        return False
+        return None
+    valid_session = state.get(SCHEDULED_ARM) == attempt.paired_arm_id and bool(attempt.paired_arm_id)
+    if attempt.action == 'disarm' and attempt.expected_arm_session is not None:
+        config = active_config(db, shop)
+        valid_session = (config and config.schedule_enabled and (valid_session or config.disarm_after_rearm)
+                         and state.get('boot_id') == attempt.expected_boot_id
+                         and state.get('arm_session') == attempt.expected_arm_session)
     if attempt.action == 'disarm' and (
-            state.get('arm_state') != 'armed' or state.get('siren_active')
-            or not attempt.paired_arm_id or state.get(SCHEDULED_ARM) != attempt.paired_arm_id):
+            state.get('arm_state') != 'armed' or state.get('siren_active') or state.get('force_armed')
+            or not valid_session):
         command.status, command.reason, command.completed_at = 'rejected', 'Scheduled disarm was no longer safe to dispatch.', now_utc()
-        return False
+        return None
     if attempt.action == 'arm' and command.status == 'queued' and (
             state.get('arm_state') != 'disarmed' or state.get('siren_active')):
         command.status, command.reason, command.completed_at = 'rejected', 'The hub became busy before dispatch.', now_utc()
-        return False
+        return None
     if now_utc() >= utc(attempt.due_at) + DELIVERY_WINDOW:
-        return False
+        return None
     if command.status == 'queued':
         # Allow the normal exit delay/ACK after dispatch, without allowing a late first delivery.
         command.expires_at = utc(attempt.due_at) + timedelta(seconds=120)
-    return True
+    if attempt.action == 'disarm' and attempt.expected_arm_session is not None:
+        return dict(expected_arm_session=attempt.expected_arm_session, expected_boot_id=attempt.expected_boot_id)
+    return {}
 
 
 def shutter_state(state, shutters):
@@ -597,7 +646,7 @@ def run_hours_tick(now=None):
         wake_alarm_pushes()
 
 
-def settings_view(db, shop, config):
+def settings_view(db, shop, config, hub):
     last = db.query(ScheduledArmAttempt).filter_by(shop_id=shop.id, owner_id=shop.user_id).order_by(
         ScheduledArmAttempt.due_at.desc()).first()
     next_disarm = config.next_disarm_at if config else None
@@ -610,6 +659,8 @@ def settings_view(db, shop, config):
         hours_enabled=bool(config and config.hours_enabled), shutters=config.shutters if config else [1],
         next_arm_at=iso(config.next_arm_at) if config else None,
         disarm_time=config.disarm_time if config else None,
+        disarm_after_rearm=bool(config and config.disarm_after_rearm),
+        guarded_disarm_supported=type((hub.reported_state or {}).get('arm_session')) is int,
         next_disarm_at=iso(next_disarm),
         last_attempt=dict(due_at=iso(last.due_at), outcome=last.outcome, reason=last.reason, action=last.action) if last else None,
         hours_policy=config.hours_policy if config else None,
@@ -637,6 +688,7 @@ def register_shop_features(app, auth_required, owned_shop_or_response):
                     # Older app builds omit the optional disarm field when saving.
                     if config and isinstance(payload, dict):
                         payload.setdefault('disarm_time', config.disarm_time)
+                        payload.setdefault('disarm_after_rearm', config.disarm_after_rearm)
                         if 'hours_policy' not in payload and config.hours_policy:
                             payload['hours_policy'] = {**config.hours_policy,
                                                        'notify': config.hours_policy['notify'] and payload.get('hours_enabled') is True}
@@ -645,6 +697,9 @@ def register_shop_features(app, auth_required, owned_shop_or_response):
                     return jsonify(ok=False, error=str(exc)), 400
                 if changes['schedule_enabled'] and os.getenv('NETTRA_SCHEDULE_WORKER') != '1':
                     return jsonify(ok=False, error='Scheduled ARM is not available on this server yet.'), 503
+                if (changes['disarm_after_rearm'] and not (config and config.disarm_after_rearm)
+                        and type((hub.reported_state or {}).get('arm_session')) is not int):
+                    return jsonify(ok=False, error='Update the hub before scheduling disarm after a manual re-arm.'), 409
                 if payload['revision'] != (config.revision if config else 0):
                     return jsonify(ok=False, error='Settings changed. Reload before saving.'), 409
                 raw = db.get(ShopFeatures, shop_id)
@@ -658,7 +713,7 @@ def register_shop_features(app, auth_required, owned_shop_or_response):
                         append_span(db, config, datetime.fromisoformat(marker['start']), utc(hub.last_seen_at), hub.reported_state)
                     raw.hours_since = now_utc() if changes['hours_enabled'] else None
                 schedule_changed = not config or any(getattr(config, key) != changes[key]
-                    for key in ('schedule_enabled', 'arm_time', 'disarm_time', 'weekdays', 'exceptions', 'timezone_name'))
+                    for key in ('schedule_enabled', 'arm_time', 'disarm_time', 'disarm_after_rearm', 'weekdays', 'exceptions', 'timezone_name'))
                 if not config or any(getattr(config, key) != changes[key]
                                      for key in ('hours_policy', 'hours_enabled', 'timezone_name', 'shutters')):
                     raw.hours_policy_since = now_utc() if changes['hours_policy'] else None
@@ -674,7 +729,7 @@ def register_shop_features(app, auth_required, owned_shop_or_response):
                         command.status, command.reason, command.completed_at = 'cancelled', 'Schedule changed.', now_utc()
                 db.commit()
                 config = raw
-            return jsonify(ok=True, settings=settings_view(db, shop, config))
+            return jsonify(ok=True, settings=settings_view(db, shop, config, hub))
 
     @app.get('/shop/<shop_id>/esp32/shop-hours')
     @auth_required

@@ -1,4 +1,4 @@
-from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, JSON, String
+from sqlalchemy import BigInteger, Boolean, Column, DateTime, ForeignKey, Integer, JSON, String, false
 from database import Base
 
 
@@ -20,6 +20,7 @@ class ShopFeatures(Base):
     hours_policy_since = Column(DateTime(timezone=True))
     next_arm_at = Column(DateTime(timezone=True), index=True)
     disarm_time = Column(String(5))
+    disarm_after_rearm = Column(Boolean, nullable=False, default=False, server_default=false())
     next_disarm_at = Column(DateTime(timezone=True), index=True)
     paired_arm_id = Column(String(128))
 
@@ -36,6 +37,8 @@ class ScheduledArmAttempt(Base):
     reason = Column(String(512))
     action = Column(String(8), nullable=False, default='arm', server_default='arm')
     paired_arm_id = Column(String(128))
+    expected_arm_session = Column(BigInteger)
+    expected_boot_id = Column(String(128))
 
 
 class ShopHoursSpan(Base):

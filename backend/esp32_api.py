@@ -89,7 +89,7 @@ def status_dict(db, shop, hub):
         "heartbeat_timeout_seconds":heartbeat_timeout(hub), "status_revision":state.get("_status_revision",0), "hub_online": online(hub), "last_seen_at": utc(hub.last_seen_at).isoformat() if hub.last_seen_at else None,
         "battery_level": None, "pending_command": pending.name if pending else None,
         "pending_command_id": pending.id if pending else None,
-        "last_command": command_dict(latest), **{k: v for k, v in state.items() if k not in ("arm_state", "_status_revision", "_hours_checkpoint", "_schedule_arm_command")},
+        "last_command": command_dict(latest), **{k: v for k, v in state.items() if not k.startswith("_") and k != "arm_state"},
     }
 
 
@@ -199,6 +199,11 @@ def validate_state(state):
             result[key] = value
             if key == 'alert_outbox_count' and value > 32:
                 raise ValueError('Invalid alert_outbox_count')
+    if 'arm_session' in state:
+        session = state['arm_session']
+        if type(session) is not int or not 0 <= session <= 0xFFFFFFFF or not result.get('boot_id'):
+            raise ValueError('Invalid arm session')
+        result['arm_session'] = session
     if any(key in state for key in ("camera_protocol_version", "camera_capacity", "cameras")):
         if type(state.get("camera_protocol_version")) is not int or state["camera_protocol_version"] != 1 or type(state.get("camera_capacity")) is not int or state["camera_capacity"] != 2:
             raise ValueError("Unsupported camera protocol")
@@ -375,6 +380,7 @@ def register_esp32_routes(app, auth_required, owned_shop_or_response, wake_alarm
                     ack_received = command.id
             accepted = []
             new_alerts = []
+            dispatched = None
             if hub.shop_id:
                 shop = db.get(Shop, hub.shop_id)
                 from shop_features import collect_hours, retain_scheduled_arm, scheduled_dispatch
@@ -418,14 +424,17 @@ def register_esp32_routes(app, auth_required, owned_shop_or_response, wake_alarm
                         enqueue_evidence(db, hub, alert, trigger_times[alert.id])
                 expire_commands(db, serial)
                 pending = db.query(Esp32Command).filter(Esp32Command.serial == serial, Esp32Command.status.in_(ACTIVE)).first()
-                if pending and scheduled_dispatch(db, hub, pending):
-                    pending.status = "dispatched"
-                else:
-                    pending = None
+                if pending:
+                    guard = scheduled_dispatch(db, hub, pending)
+                    if guard is not None:
+                        if pending.name == 'stop' and pending.status == 'queued':
+                            app.logger.info('STOP %s dispatched after %.3fs', pending.id,
+                                            (hub.last_seen_at - utc(pending.created_at)).total_seconds())
+                        pending.status = "dispatched"
+                        dispatched = {**command_dict(pending), **guard}
             else:
-                pending = None
                 accepted = record_factory_events(db, hub, events)
-            result = {"ok": True, "paired": bool(hub.shop_id), "command": command_dict(pending),
+            result = {"ok": True, "paired": bool(hub.shop_id), "command": dispatched,
                       "ack_received": ack_received, "accepted_event_ids": accepted}
             try:
                 offer = sync_ota(db, hub, ota_report)

@@ -56,22 +56,28 @@ class ShopFeatureTests(unittest.TestCase):
             self.assertEqual(db.query(Esp32Command).count(), 1)
             self.assertEqual(db.query(Alert).count(), 0)
 
-    def confirm_scheduled_arm(self):
-        attempt = self.due_attempt(disarm_time='07:00')
-        command = self.sync().json['command']
+    def confirm_scheduled_arm(self, disarm_after_rearm=False):
+        state = dict(fixture.STATE)
+        if disarm_after_rearm:
+            state.update(boot_id='scheduled-test-boot', arm_session=0)
+            self.assertEqual(self.sync(state).status_code, 200)
+        attempt = self.due_attempt(disarm_time='07:00', disarm_after_rearm=disarm_after_rearm)
+        command = self.sync(state).json['command']
         self.assertEqual(command['id'], attempt.command_id)
-        armed = {**fixture.STATE, 'arm_state': 'armed'}
+        armed = {**state, 'arm_state': 'armed'}
+        if disarm_after_rearm:
+            armed['arm_session'] = 1
         self.assertEqual(self.sync(armed, ack={'id': command['id'], 'status': 'applied'}).status_code, 200)
         run_schedule_tick()
         return armed
 
-    def make_disarm_due(self):
+    def make_disarm_due(self, when=None):
         with SessionLocal() as db:
             settings = db.get(ShopFeatures, self.shop_id)
             self.assertIsNotNone(settings.paired_arm_id)
-            settings.next_disarm_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+            settings.next_disarm_at = when or datetime.now(timezone.utc) - timedelta(seconds=1)
             db.commit()
-        run_schedule_tick()
+        run_schedule_tick(max(when, datetime.now(timezone.utc)) if when else None)
 
     def test_disarm_ends_a_confirmed_scheduled_arm(self):
         armed = self.confirm_scheduled_arm()
@@ -138,6 +144,56 @@ class ShopFeatureTests(unittest.TestCase):
         with SessionLocal() as db:
             self.assertEqual(db.query(Esp32Command).count(), 1)
             self.assertEqual(db.query(Alert).filter_by(event_type='scheduled-disarm-missed').count(), 1)
+
+    def rearm_during_window(self):
+        original = self.confirm_scheduled_arm(disarm_after_rearm=True)
+        self.sync({**original, 'arm_state': 'disarmed'})
+        state = {**original, 'arm_session': 2}
+        self.assertEqual(self.sync(state).status_code, 200)
+        return state
+
+    def test_opt_in_disarms_a_confirmed_normal_rearm_with_a_hub_session_guard(self):
+        armed = self.rearm_during_window()
+        self.make_disarm_due(datetime.now(timezone.utc) + timedelta(seconds=2))
+        command = self.sync(armed).json['command']
+        self.assertEqual(command['name'], 'disarm')
+        self.assertEqual(command['expected_boot_id'], armed['boot_id'])
+        self.assertEqual(command['expected_arm_session'], 2)
+        disarmed = {**armed, 'arm_state': 'disarmed'}
+        self.assertIsNone(self.sync(disarmed).json['command'])
+        self.assertEqual(self.sync(disarmed, ack={'id': command['id'], 'status': 'applied'}).status_code, 200)
+        run_schedule_tick()
+        with SessionLocal() as db:
+            self.assertEqual(db.query(ScheduledArmAttempt).filter_by(action='disarm').one().outcome, 'applied')
+            self.assertEqual(db.query(Alert).count(), 0)
+
+    def test_guarded_dispatch_rejects_new_arm_session_alarm_or_reboot(self):
+        for changed in ({'arm_session': 3}, {'siren_active': True}, {'boot_id': 'new-session'}):
+            with self.subTest(changed=changed):
+                fixture.Esp32Tests.setUp(self)
+                self.path = f'/shop/{self.shop_id}/esp32/shop-features'
+                armed = self.rearm_during_window()
+                self.make_disarm_due(datetime.now(timezone.utc) + timedelta(seconds=2))
+                self.assertIsNone(self.sync({**armed, **changed}).json['command'])
+                run_schedule_tick()
+                with SessionLocal() as db:
+                    self.assertEqual(db.query(ScheduledArmAttempt).filter_by(action='disarm').one().outcome, 'rejected')
+
+    def test_manual_rearm_reported_after_disarm_time_is_ineligible(self):
+        armed = self.rearm_during_window()
+        self.make_disarm_due(datetime.now(timezone.utc) - timedelta(seconds=1))
+        self.assertIsNone(self.sync(armed).json['command'])
+        with SessionLocal() as db:
+            self.assertEqual(db.query(ScheduledArmAttempt).filter_by(action='disarm').one().outcome, 'skipped')
+
+    def test_disarm_rearm_opt_in_requires_capable_hub_and_survives_older_app_save(self):
+        self.assertEqual(self.settings(disarm_time='07:00', disarm_after_rearm=True).status_code, 409)
+        self.sync({**fixture.STATE, 'boot_id': 'capable', 'arm_session': 0})
+        settings = self.settings(disarm_time='07:00', disarm_after_rearm=True).json['settings']
+        self.assertTrue(settings.pop('disarm_after_rearm'))
+        older = self.client.put(self.path, headers=self.auth, json=settings)
+        self.assertEqual(older.status_code, 200)
+        self.assertTrue(older.json['settings']['disarm_after_rearm'])
 
     def test_disarm_dispatch_respects_an_active_siren(self):
         armed = self.confirm_scheduled_arm()
