@@ -59,7 +59,14 @@ def register_camera_advisory_routes(app, send_push):
                 return reply("failed")
             if camera_id == 2 and not any(c.get('camera_id') == 2 and c.get('enabled') is True for c in (hub.reported_state or {}).get('cameras', [])):
                 return jsonify(ok=False, error='Camera 2 is not configured on this hub'), 409
+            from camera_view_api import legacy_replaced
             receipt = db.get(Esp32CameraAdvisoryReceipt, receipt_id)
+            if not receipt and legacy_replaced(db, hub, camera_id):
+                until = now + COOLDOWN
+                db.add(Esp32CameraAdvisoryReceipt(id=receipt_id, serial=serial, camera_id=camera_id,
+                       status="suppressed", attempts=0, attempted_at=now, cooldown_until=until))
+                db.commit()
+                return reply("suppressed", until)
             if receipt:
                 if receipt.camera_id != camera_id:
                     return jsonify(ok=False, error="Event identity mismatch"), 409

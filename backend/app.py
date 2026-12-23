@@ -1571,7 +1571,8 @@ def alerts(shop_id):
                 Alert.event_type.startswith('intrusion'), Alert.event_type.startswith('shutter'),
                 Alert.event_type.in_(('smoke', 'panic', 'scheduled-arm-missed', 'scheduled-disarm-missed',
                                       'shop-opened-early', 'shop-still-open', 'possible-handgun-1', 'possible-handgun-2',
-                                      *(f'camera-interference-{n}' for n in range(1, 5)))),
+                                      *(f'camera-interference-{n}' for n in range(1, 5)),
+                                      *(f'camera-view-{event}-{n}' for event in ('blocked', 'restored') for n in (1, 2)))),
             ))
         elif view == 'system':
             query = query.filter(Alert.event_type.in_(('armed', 'disarmed', 'test')))
@@ -1636,6 +1637,8 @@ from live_api import register_live_routes
 register_live_routes(app, auth_required, owned_shop_or_response)
 register_esp32_routes(app, auth_required, owned_shop_or_response, wake_alarm_pushes)
 register_camera_advisory_routes(app, lambda messages: send_expo_push_messages(messages))
+from camera_view_api import register_camera_view_routes
+register_camera_view_routes(app)
 register_operations_routes(app, auth_required, owned_shop_or_response, lambda: r2_client())
 from shop_features import register_shop_features, start_scheduler
 from weapon_api import register_weapon_routes

@@ -48,10 +48,21 @@ def deliver_pending_alarm_pushes(send_push, limit=20):
         now = datetime.now(timezone.utc)
         lease = str(uuid4())
         with SessionLocal() as db:
+            notice = (db.query(Alert.event_type, AlarmPushDelivery.status)
+                      .join(AlarmPushDelivery, AlarmPushDelivery.alert_id == Alert.id)
+                      .filter(AlarmPushDelivery.id == delivery_id).first())
+            camera_view = bool(notice and notice.event_type.startswith('camera-view-'))
+            if camera_view and notice.status == 'sending':
+                # The previous camera-notice send may have reached Expo. Never replay it.
+                db.query(AlarmPushDelivery).filter_by(id=delivery_id, status='sending').filter(
+                    AlarmPushDelivery.next_attempt_at <= now,
+                ).update({'status': 'uncertain'}, synchronize_session=False)
+                db.commit()
+                continue
             # Atomic compare-and-set works across processes as well as threads.
             claimed = db.query(AlarmPushDelivery).filter(
                 AlarmPushDelivery.id == delivery_id,
-                AlarmPushDelivery.status.in_(("pending", "sending")),
+                AlarmPushDelivery.status.in_(("pending",) if camera_view else ("pending", "sending")),
                 AlarmPushDelivery.next_attempt_at <= now,
             ).update({"status": "sending", "lease_id": lease,
                       "next_attempt_at": now + timedelta(seconds=LEASE_SECONDS),
@@ -81,6 +92,11 @@ def deliver_pending_alarm_pushes(send_push, limit=20):
                 title = "Shop opened early" if alert.event_type == "shop-opened-early" else "Shop still open"
                 message.update(title=title, body=f"{shop.shop_name}. Review the shutter status in Nettra.",
                                priority="normal")
+            elif camera_view:
+                _, _, outcome, camera = alert.event_type.split('-')
+                title = f"Camera {camera} view {'blocked' if outcome == 'blocked' else 'restored'}"
+                message.update(title=title, body=f"{shop.shop_name}. {title}.",
+                               sound=None, channelId="camera-advisories", priority="normal")
             elif alert.event_type.startswith("possible-handgun-"):
                 message.update(title="Nettra security advisory", body="Open Nettra to review a camera advisory.",
                                sound=None, channelId="security-advisories", priority="normal")
@@ -93,6 +109,7 @@ def deliver_pending_alarm_pushes(send_push, limit=20):
             token_id, token_value = token.id, token.expo_push_token
 
         outcome, ticket_id, invalid_token = "pending", None, False
+        result = ticket = None
         try:
             result = send_push([message])
             data = result.get("data") if isinstance(result, dict) else None
@@ -109,7 +126,11 @@ def deliver_pending_alarm_pushes(send_push, limit=20):
                     if invalid_token or error == "MessageTooBig":
                         outcome = "failed"
         except Exception:
-            log.warning("Alarm push attempt failed; queued for retry delivery=%s", delivery_id)
+            if camera_view:
+                outcome = 'uncertain'
+            log.warning("Alarm push transport failed delivery=%s", delivery_id)
+        if camera_view and outcome == 'pending' and (not isinstance(ticket, dict) or ticket.get('status') != 'error'):
+            outcome = 'uncertain'  # Only an explicit provider rejection may be retried.
 
         with SessionLocal() as db:
             row = db.query(AlarmPushDelivery).filter_by(id=delivery_id).with_for_update().one()

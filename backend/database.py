@@ -174,6 +174,19 @@ class Esp32Hub(Base):
     reported_state = Column(JSON, nullable=True)
 
 
+class CameraViewState(Base):
+    __tablename__ = "camera_view_states"
+
+    serial = Column(String(128), ForeignKey("esp32_hubs.serial", ondelete="CASCADE"), primary_key=True)
+    camera_id = Column(Integer, primary_key=True)
+    shop_id = Column(String(128), ForeignKey("shops.id", ondelete="CASCADE"), nullable=False)
+    revision = Column(String(32), nullable=False)
+    state = Column(String(16), nullable=False)
+    observed_at = Column(DateTime(timezone=True), nullable=False)
+    started = Column(Boolean, nullable=False, default=False)
+    open_alert_id = Column(String(128), nullable=True)
+
+
 class Esp32CameraConfig(Base):
     __tablename__ = "esp32_camera_configs"
 

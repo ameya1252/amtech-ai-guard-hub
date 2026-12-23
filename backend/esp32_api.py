@@ -80,6 +80,9 @@ def status_dict(db, shop, hub):
     latest = db.query(Esp32Command).filter(Esp32Command.serial == hub.serial).order_by(Esp32Command.created_at.desc()).first()
     pending = latest if latest and latest.status in ACTIVE else None
     state = hub.reported_state or {}
+    if state.get("cameras"):
+        from camera_view_api import present_views
+        state = {**state, "cameras": present_views(db, hub, state["cameras"])}
     capabilities = capabilities_for_state(state)
     if getattr(g, 'user_id', shop.user_id) != shop.user_id:
         capabilities = {**capabilities, **{key: False for key in ('arm','force_arm','disarm','stop','editable_contacts','media','shop_features')}}
@@ -235,6 +238,11 @@ def validate_state(state):
             if 'interference_advisory' in camera:
                 if type(camera['interference_advisory']) is not bool: raise ValueError('Invalid camera advisory')
                 item['interference_advisory'] = camera['interference_advisory']
+            if 'video_blind_hint' in camera:
+                hint = camera['video_blind_hint']
+                if type(hint) is not int or not 0 <= hint <= 0xFFFFFFFF:
+                    raise ValueError('Invalid camera verification hint')
+                item['video_blind_hint'] = hint
             normalized.append(item)
         normalized.sort(key=lambda item: item['camera_id'])
         if [c['camera_id'] for c in normalized] != [1, 2] or not normalized[0]['enabled']:
